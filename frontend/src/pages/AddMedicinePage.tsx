@@ -1,0 +1,350 @@
+import { Suspense, lazy, useEffect, useState, type FormEvent } from 'react';
+import { useNavigate } from 'react-router-dom';
+import { Plus, QrCode, Sparkles, Trash2 } from 'lucide-react';
+import { api } from '../api/client';
+import type { Category, IngredientInput, Location, LookupSuggestion } from '../types/api';
+
+const ScannerModal = lazy(() =>
+  import('../components/ScannerModal').then((m) => ({ default: m.ScannerModal })),
+);
+
+export function AddMedicinePage() {
+  const navigate = useNavigate();
+  const [categories, setCategories] = useState<Category[]>([]);
+  const [locations, setLocations] = useState<Location[]>([]);
+
+  const [brandName, setBrandName] = useState('');
+  const [barcode, setBarcode] = useState('');
+  const [expiry, setExpiry] = useState('');
+  const [batchNumber, setBatchNumber] = useState('');
+  const [dosageForm, setDosageForm] = useState('Tablet');
+  const [categoryId, setCategoryId] = useState<number>(1);
+  const [locationId, setLocationId] = useState<number>(1);
+  const [subNote, setSubNote] = useState('');
+
+  const [packs, setPacks] = useState<number>(1);
+  const [packSize, setPackSize] = useState<number>(10);
+  const [unit, setUnit] = useState('tablets');
+  const [ingredients, setIngredients] = useState<IngredientInput[]>([{ name: '', strength: '' }]);
+  const [source, setSource] = useState('manual');
+
+  const [suggestions, setSuggestions] = useState<LookupSuggestion[]>([]);
+  const [llmReady, setLlmReady] = useState(false);
+  const [llmLoading, setLlmLoading] = useState(false);
+  const [scannerOpen, setScannerOpen] = useState(false);
+  const [error, setError] = useState('');
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    void Promise.all([api.categories(), api.locations()]).then(([c, l]) => {
+      setCategories(c.categories);
+      setLocations(l.locations);
+      if (c.categories.length > 0) setCategoryId(c.categories[0].id);
+      if (l.locations.length > 0) setLocationId(l.locations[0].id);
+    });
+  }, []);
+
+  async function runLookup(q: string, bc = '') {
+    if (!q.trim() && !bc.trim()) {
+      setSuggestions([]);
+      return;
+    }
+    const res = await api.lookup(q, bc);
+    setSuggestions(res.suggestions);
+    setLlmReady(res.llm_ready);
+    if (res.gs1.barcode) setBarcode(res.gs1.barcode);
+    if (res.gs1.expiry_ym) {
+      const [yyyy, mm] = res.gs1.expiry_ym.split('-');
+      if (yyyy && mm) setExpiry(`${mm}/${yyyy}`);
+    }
+    if (res.gs1.batch_number) setBatchNumber(res.gs1.batch_number);
+  }
+
+  function applySuggestion(s: LookupSuggestion) {
+    setBrandName(s.brand_name);
+    if (s.dosage_form) setDosageForm(s.dosage_form);
+    if (s.default_unit) setUnit(s.default_unit);
+    if (s.barcode) setBarcode(s.barcode);
+    if (s.ingredients.length > 0) setIngredients(s.ingredients);
+    if (s.suggested_category) {
+      const match = categories.find(
+        (c) => c.name.toLowerCase() === s.suggested_category?.toLowerCase(),
+      );
+      if (match) setCategoryId(match.id);
+    }
+    setSource(s.source);
+    setSuggestions([]);
+  }
+
+  async function askLLM() {
+    if (!brandName.trim()) return;
+    setError('');
+    setLlmLoading(true);
+    try {
+      const suggestion = await api.lookupLLM(brandName);
+      applySuggestion(suggestion);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'LLM lookup failed');
+    } finally {
+      setLlmLoading(false);
+    }
+  }
+
+  async function handleSubmit(e: FormEvent) {
+    e.preventDefault();
+    setError('');
+    setSaving(true);
+    try {
+      await api.createBatch({
+        brand_name: brandName,
+        ingredients,
+        category_id: categoryId,
+        dosage_form: dosageForm,
+        barcode,
+        location_id: locationId,
+        sub_note: subNote,
+        batch_number: batchNumber,
+        expiry,
+        quantity: packs * packSize,
+        unit,
+        source,
+      });
+      navigate('/inventory');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to save medicine batch');
+    } finally {
+      setSaving(false);
+    }
+  }
+
+  return (
+    <div className="max-w-2xl space-y-6">
+      <div className="flex items-center justify-between">
+        <div>
+          <h2 className="text-2xl font-bold text-slate-900">Add Medicine Batch</h2>
+          <p className="text-sm text-slate-500">Enter brand & MM/YYYY expiry; confirm composition before saving.</p>
+        </div>
+        <button
+          type="button"
+          onClick={() => setScannerOpen(true)}
+          className="px-3.5 py-2 rounded-xl border border-slate-300 bg-white text-sm font-medium flex items-center gap-2 hover:bg-slate-50"
+        >
+          <QrCode className="h-4 w-4 text-teal-600" />
+          Scan
+        </button>
+      </div>
+
+      {error && (
+        <div className="text-sm text-red-700 bg-red-50 border border-red-200 rounded-xl p-3">
+          {error}
+        </div>
+      )}
+
+      <form onSubmit={handleSubmit} className="bg-white rounded-2xl border border-slate-200 p-5 space-y-5">
+        <div className="space-y-2">
+          <label className="block text-sm font-medium text-slate-700">Medicine Name</label>
+          <div className="flex gap-2">
+            <input
+              type="text"
+              required
+              value={brandName}
+              onChange={(e) => {
+                setBrandName(e.target.value);
+                void runLookup(e.target.value);
+              }}
+              placeholder="e.g. Dolo 650, Pan-D, Augmentin 625"
+              className="flex-1 rounded-xl border border-slate-300 px-3.5 py-2 text-sm"
+            />
+            {llmReady && (
+              <button
+                type="button"
+                onClick={askLLM}
+                disabled={llmLoading}
+                className="px-3 py-2 rounded-xl bg-indigo-50 text-indigo-700 border border-indigo-200 text-xs font-medium flex items-center gap-1.5 hover:bg-indigo-100"
+              >
+                <Sparkles className="h-3.5 w-3.5" />
+                {llmLoading ? 'Resolving...' : 'AI Lookup'}
+              </button>
+            )}
+          </div>
+
+          {suggestions.length > 0 && (
+            <div className="border border-slate-200 rounded-xl divide-y divide-slate-100 bg-slate-50">
+              {suggestions.map((s, idx) => (
+                <button
+                  key={`${s.brand_name}-${idx}`}
+                  type="button"
+                  onClick={() => applySuggestion(s)}
+                  className="w-full text-left px-3 py-2 hover:bg-teal-50 flex items-center justify-between text-xs"
+                >
+                  <div>
+                    <span className="font-semibold text-slate-900">{s.brand_name}</span>
+                    <span className="text-slate-600 ml-2">{s.display_name || s.composition_raw}</span>
+                  </div>
+                  <span className="uppercase text-[10px] font-semibold text-teal-700">{s.source}</span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
+        <div className="space-y-2">
+          <div className="flex items-center justify-between">
+            <label className="block text-sm font-medium text-slate-700">Active Composition (Exact Strength)</label>
+            <button
+              type="button"
+              onClick={() => setIngredients((prev) => [...prev, { name: '', strength: '' }])}
+              className="text-xs text-teal-700 font-medium flex items-center gap-1"
+            >
+              <Plus className="h-3.5 w-3.5" /> Add ingredient
+            </button>
+          </div>
+          {ingredients.map((ing, idx) => (
+            <div key={idx} className="flex gap-2">
+              <input
+                type="text"
+                required
+                value={ing.name}
+                onChange={(e) =>
+                  setIngredients((prev) =>
+                    prev.map((item, i) => (i === idx ? { ...item, name: e.target.value } : item)),
+                  )
+                }
+                placeholder="Ingredient e.g. Paracetamol"
+                className="flex-1 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              <input
+                type="text"
+                value={ing.strength}
+                onChange={(e) =>
+                  setIngredients((prev) =>
+                    prev.map((item, i) => (i === idx ? { ...item, strength: e.target.value } : item)),
+                  )
+                }
+                placeholder="Strength e.g. 650mg"
+                className="w-32 rounded-xl border border-slate-300 px-3 py-2 text-sm"
+              />
+              {ingredients.length > 1 && (
+                <button
+                  type="button"
+                  onClick={() => setIngredients((prev) => prev.filter((_, i) => i !== idx))}
+                  className="p-2 text-slate-400 hover:text-red-600"
+                >
+                  <Trash2 className="h-4 w-4" />
+                </button>
+              )}
+            </div>
+          ))}
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Therapeutic Category</label>
+            <select
+              value={categoryId}
+              onChange={(e) => setCategoryId(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white"
+            >
+              {categories.map((c) => (
+                <option key={c.id} value={c.id}>
+                  {c.name}
+                </option>
+              ))}
+            </select>
+          </div>
+
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Expiry (MM/YYYY)</label>
+            <input
+              type="text"
+              required
+              value={expiry}
+              onChange={(e) => setExpiry(e.target.value)}
+              placeholder="08/2027"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-3 gap-3">
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Packs / Strips</label>
+            <input
+              type="number"
+              min={0.1}
+              step="any"
+              value={packs}
+              onChange={(e) => setPacks(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Units / Pack</label>
+            <input
+              type="number"
+              min={0.1}
+              step="any"
+              value={packSize}
+              onChange={(e) => setPackSize(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+          <div>
+            <label className="block text-xs font-medium text-slate-600 mb-1">Unit</label>
+            <input
+              type="text"
+              value={unit}
+              onChange={(e) => setUnit(e.target.value)}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Storage Location</label>
+            <select
+              value={locationId}
+              onChange={(e) => setLocationId(Number(e.target.value))}
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm bg-white"
+            >
+              {locations.map((l) => (
+                <option key={l.id} value={l.id}>
+                  {l.name}
+                </option>
+              ))}
+            </select>
+          </div>
+          <div>
+            <label className="block text-sm font-medium text-slate-700 mb-1">Shelf / Spot Note (optional)</label>
+            <input
+              type="text"
+              value={subNote}
+              onChange={(e) => setSubNote(e.target.value)}
+              placeholder="e.g. Top shelf pouch"
+              className="w-full rounded-xl border border-slate-300 px-3 py-2 text-sm"
+            />
+          </div>
+        </div>
+
+        <button
+          type="submit"
+          disabled={saving}
+          className="w-full rounded-xl bg-teal-600 text-white py-2.5 text-sm font-semibold hover:bg-teal-700 disabled:opacity-60"
+        >
+          {saving ? 'Saving...' : `Save Batch (${packs * packSize} ${unit})`}
+        </button>
+      </form>
+
+      {scannerOpen && (
+        <Suspense fallback={null}>
+          <ScannerModal
+            open={scannerOpen}
+            onClose={() => setScannerOpen(false)}
+            onDetected={(raw) => void runLookup(brandName, raw)}
+          />
+        </Suspense>
+      )}
+    </div>
+  );
+}

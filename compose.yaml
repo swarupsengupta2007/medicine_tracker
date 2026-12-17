@@ -1,0 +1,20 @@
+services:
+  medicine-tracker:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: medicine-tracker
+    restart: unless-stopped
+    ports:
+      - "8080:8080"
+    env_file:
+      - .env
+    environment:
+      PORT: "8080"
+      DB_PATH: "/data/medtracker.db"
+      STATIC_DIR: "/app/frontend/dist"
+    volumes:
+      - medtracker_data:/data
+
+volumes:
+  medtracker_data:
