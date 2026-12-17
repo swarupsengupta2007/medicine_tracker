@@ -9,12 +9,12 @@ import {
   MapPin,
   Pencil,
   Send,
-  ServerCog,
   Tags,
   Trash2,
   Upload,
   Users,
 } from 'lucide-react';
+import { AISettingsSection } from '../components/AISettingsSection';
 import { api } from '../api/client';
 import type {
   Category,
@@ -84,10 +84,6 @@ export function SettingsPage({ user }: { user: User }) {
     col_barcode: '',
   });
 
-  const [llmBaseUrl, setLlmBaseUrl] = useState('');
-  const [llmModel, setLlmModel] = useState('');
-  const [llmApiKey, setLlmApiKey] = useState('');
-
   const [statusMsg, setStatusMsg] = useState('');
   const [errorMsg, setErrorMsg] = useState('');
 
@@ -104,14 +100,11 @@ export function SettingsPage({ user }: { user: User }) {
     setCategories(cats.categories);
 
     if (user.role === 'admin') {
-      const [cfg, uList, invList, catStats] = await Promise.all([
-        api.adminSettings(),
+      const [uList, invList, catStats] = await Promise.all([
         api.users(),
         api.invites(),
         api.catalogStats(),
       ]);
-      setLlmBaseUrl(cfg.llm_base_url ?? '');
-      setLlmModel(cfg.llm_model ?? '');
       setUsers(uList.users);
       setInvites(invList.invites);
       setCatalogCount(catStats.count);
@@ -307,19 +300,6 @@ export function SettingsPage({ user }: { user: User }) {
           : `Exported ${total} catalog entries.`,
       );
     });
-  }
-
-  async function saveLLM(e: FormEvent) {
-    e.preventDefault();
-    await runAction(async () => {
-      const payload: Record<string, string> = {
-        llm_base_url: llmBaseUrl,
-        llm_model: llmModel,
-      };
-      if (llmApiKey.trim()) payload.llm_api_key = llmApiKey.trim();
-      await api.updateAdminSettings(payload);
-      setLlmApiKey('');
-    }, 'LLM settings saved.');
   }
 
   return (
@@ -1090,41 +1070,7 @@ export function SettingsPage({ user }: { user: User }) {
             </form>
           </section>
 
-          <section className="bg-white rounded-2xl border border-slate-200 p-5 space-y-4">
-            <div className="flex items-center gap-2 font-semibold text-slate-900">
-              <ServerCog className="h-4 w-4 text-indigo-600" />
-              OpenAI-Compatible LLM Fallback (Admin)
-            </div>
-            <form onSubmit={(e) => void saveLLM(e)} className="grid gap-3 sm:grid-cols-2">
-              <input
-                type="url"
-                value={llmBaseUrl}
-                onChange={(e) => setLlmBaseUrl(e.target.value)}
-                placeholder="Base URL e.g. http://ollama:11434/v1"
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-              <input
-                type="text"
-                value={llmModel}
-                onChange={(e) => setLlmModel(e.target.value)}
-                placeholder="Model e.g. gpt-4o-mini or llama3.2"
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-              <input
-                type="password"
-                value={llmApiKey}
-                onChange={(e) => setLlmApiKey(e.target.value)}
-                placeholder="API Key (leave blank to keep existing)"
-                className="rounded-xl border border-slate-300 px-3 py-2 text-sm"
-              />
-              <button
-                type="submit"
-                className="rounded-xl bg-indigo-600 text-white text-sm font-medium px-4 py-2 hover:bg-indigo-700"
-              >
-                Save LLM Config
-              </button>
-            </form>
-          </section>
+          <AISettingsSection onStatus={setStatusMsg} onError={setErrorMsg} />
 
           <section className="bg-white rounded-2xl border border-slate-200 p-5 flex items-center justify-between flex-wrap gap-3">
             <div className="flex items-center gap-2 font-semibold text-slate-900">

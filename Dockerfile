@@ -16,7 +16,7 @@ RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w" -o /out/medtrac
 
 # Stage 3: Minimal single runtime container
 FROM alpine:3.21
-RUN apk add --no-cache ca-certificates tzdata wget \
+RUN apk add --no-cache ca-certificates tzdata wget poppler-utils \
     && addgroup -S app && adduser -S app -G app \
     && mkdir -p /data /app/frontend/dist \
     && chown -R app:app /data /app

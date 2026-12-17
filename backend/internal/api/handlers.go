@@ -995,29 +995,17 @@ func (s *Server) handleUpdateMyNotification(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleGetAdminSettings(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.db.QueryContext(r.Context(), `SELECT key, value FROM system_settings`)
+	payload, err := s.lookup.AI().Settings(r.Context())
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "failed to load settings")
 		return
 	}
-	defer rows.Close()
-
-	settings := map[string]string{
-		"llm_base_url": s.cfg.LLMBaseURL,
-		"llm_model":    s.cfg.LLMModel,
-		"has_llm_key":  strconv.FormatBool(s.cfg.LLMAPIKey != ""),
-	}
-	for rows.Next() {
-		var k, v string
-		if err := rows.Scan(&k, &v); err == nil {
-			if k == "llm_api_key" {
-				settings["has_llm_key"] = strconv.FormatBool(v != "")
-				continue
-			}
-			settings[k] = v
-		}
-	}
-	writeJSON(w, http.StatusOK, settings)
+	compat := payload.APIProviders["openai_compat"]
+	writeJSON(w, http.StatusOK, map[string]string{
+		"llm_base_url": compat.BaseURL,
+		"llm_model":    compat.Model,
+		"has_llm_key":  strconv.FormatBool(compat.HasAPIKey),
+	})
 }
 
 func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Request) {
@@ -1026,24 +1014,9 @@ func (s *Server) handleUpdateAdminSettings(w http.ResponseWriter, r *http.Reques
 		writeError(w, http.StatusBadRequest, "invalid settings payload")
 		return
 	}
-	allowed := map[string]bool{
-		"llm_base_url": true,
-		"llm_api_key":  true,
-		"llm_model":    true,
-	}
-	now := time.Now().UTC().Format(time.RFC3339)
-	for k, v := range req {
-		if !allowed[k] {
-			continue
-		}
-		if _, err := s.db.ExecContext(r.Context(), `
-			INSERT INTO system_settings (key, value, updated_at)
-			VALUES (?, ?, ?)
-			ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
-		`, k, strings.TrimSpace(v), now); err != nil {
-			writeError(w, http.StatusInternalServerError, "failed to save setting")
-			return
-		}
+	if err := s.lookup.AI().UpdateLegacySettings(r.Context(), req); err != nil {
+		writeError(w, http.StatusBadRequest, err.Error())
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }

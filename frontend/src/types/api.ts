@@ -163,3 +163,146 @@ export interface ActivityEntry {
   user_name: string;
   brand_name: string;
 }
+
+export type AISection = 'api' | 'acp';
+
+export type APIProviderID =
+  | 'openai'
+  | 'anthropic'
+  | 'gemini'
+  | 'xai'
+  | 'meta_muse'
+  | 'openrouter'
+  | 'openai_compat';
+
+export type ACPProviderID =
+  | 'codex'
+  | 'claude_code'
+  | 'grok'
+  | 'antigravity'
+  | 'opencode';
+
+export type BindingMode =
+  | 'codex_app_server'
+  | 'codex_exec'
+  | 'acp'
+  | 'claude_stream_json';
+
+export interface APIProviderMeta {
+  id: APIProviderID;
+  label: string;
+  description: string;
+  default_base_url: string;
+  default_model: string;
+  suggested_models: string[];
+  requires_base_url: boolean;
+  key_optional: boolean;
+  supports_pdf: boolean;
+}
+
+export interface ACPBindingModeOption {
+  id: BindingMode;
+  label: string;
+  default_command: string;
+  default_args: string[];
+}
+
+export interface ACPProviderMeta {
+  id: ACPProviderID;
+  label: string;
+  description: string;
+  default_mode: BindingMode;
+  modes: ACPBindingModeOption[];
+  default_force_image: boolean;
+}
+
+export interface APIProviderConfig {
+  id: APIProviderID;
+  enabled: boolean;
+  base_url: string;
+  model: string;
+  has_api_key: boolean;
+  api_key_hint?: string;
+}
+
+export interface ACPProviderConfig {
+  id: ACPProviderID;
+  enabled: boolean;
+  binding_mode: BindingMode;
+  command: string;
+  args: string[];
+  model: string;
+  env_home?: string;
+  force_image_blocks: boolean;
+}
+
+export interface LocalCLIProbe {
+  id: ACPProviderID;
+  command: string;
+  installed: boolean;
+  resolved_path?: string;
+  version?: string;
+}
+
+export interface AISettingsPayload {
+  active_section: AISection;
+  active_api_provider: APIProviderID;
+  active_acp_provider: ACPProviderID;
+  reasoning_effort: string;
+  timeout_seconds: number;
+  api_providers: Record<APIProviderID, APIProviderConfig>;
+  acp_providers: Record<ACPProviderID, ACPProviderConfig>;
+  legacy_compatible: boolean;
+  ready: boolean;
+  api_catalog: APIProviderMeta[];
+  acp_catalog: ACPProviderMeta[];
+  cli_probes: LocalCLIProbe[];
+}
+
+export interface APIProviderUpdate {
+  enabled?: boolean;
+  base_url?: string;
+  model?: string;
+  api_key?: string;
+  clear_api_key?: boolean;
+}
+
+export interface AISettingsUpdate {
+  active_section?: AISection;
+  active_api_provider?: APIProviderID;
+  active_acp_provider?: ACPProviderID;
+  reasoning_effort?: string;
+  timeout_seconds?: number;
+  api_providers?: Partial<Record<APIProviderID, APIProviderUpdate>>;
+  acp_providers?: Partial<Record<ACPProviderID, ACPProviderConfig>>;
+}
+
+export interface AITestOutcome {
+  ok: boolean;
+  section: AISection;
+  provider: string;
+  model?: string;
+  detail: string;
+  latency_ms: number;
+}
+
+export interface ImageExtractionResult {
+  section: AISection;
+  provider: string;
+  model?: string;
+  brand_name: string;
+  manufacturer?: string;
+  dosage_form?: string;
+  default_unit?: string;
+  pack_size?: number;
+  suggested_category?: string;
+  expiry?: string;
+  batch_number?: string;
+  barcode?: string;
+  ingredients: IngredientInput[];
+  notes?: string;
+  confidence?: string;
+  canonical_key?: string;
+  display_name?: string;
+  catalog_matched?: boolean;
+}

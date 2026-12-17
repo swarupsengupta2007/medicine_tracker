@@ -4,9 +4,14 @@ import type {
 } from '@simplewebauthn/browser';
 import type {
   ActivityEntry,
+  AISection,
+  AISettingsPayload,
+  AISettingsUpdate,
+  AITestOutcome,
   Category,
   CategoryGroup,
   DashboardResponse,
+  ImageExtractionResult,
   IngredientInput,
   InviteSummary,
   Location,
@@ -140,6 +145,8 @@ export const api = {
   },
   lookupLLM: (query: string) =>
     request<LookupSuggestion>('/lookup/llm', { method: 'POST', body: JSON.stringify({ query }) }),
+  lookupImage: (formData: FormData) =>
+    request<ImageExtractionResult>('/lookup/image', { method: 'POST', body: formData }),
 
   createBatch: (body: {
     brand_name: string;
@@ -270,4 +277,12 @@ export const api = {
   adminSettings: () => request<Record<string, string>>('/admin/settings'),
   updateAdminSettings: (body: Record<string, string>) =>
     request<{ ok: boolean }>('/admin/settings', { method: 'PATCH', body: JSON.stringify(body) }),
+  aiSettings: () => request<AISettingsPayload>('/admin/ai/settings'),
+  updateAISettings: (body: AISettingsUpdate) =>
+    request<AISettingsPayload>('/admin/ai/settings', { method: 'PATCH', body: JSON.stringify(body) }),
+  testAIProvider: (section: AISection, provider: string) =>
+    request<AITestOutcome>('/admin/ai/test', {
+      method: 'POST',
+      body: JSON.stringify({ section, provider }),
+    }),
 };

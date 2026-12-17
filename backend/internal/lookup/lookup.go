@@ -1,19 +1,14 @@
 package lookup
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
-	"encoding/json"
-	"errors"
-	"fmt"
-	"io"
-	"net/http"
 	"regexp"
 	"strings"
-	"time"
 
+	"github.com/swarup/medicine_tracker/backend/internal/ai"
 	"github.com/swarup/medicine_tracker/backend/internal/config"
+	"github.com/swarup/medicine_tracker/backend/internal/media"
 	"github.com/swarup/medicine_tracker/backend/internal/model"
 )
 
@@ -45,22 +40,25 @@ type Response struct {
 	LLMReady    bool          `json:"llm_ready"`
 }
 
-// Service performs hybrid local + LLM medicine composition resolution.
+// Service performs hybrid local + AI medicine composition resolution and image extraction.
 type Service struct {
-	db         *sql.DB
-	cfg        config.Config
-	httpClient *http.Client
+	db  *sql.DB
+	cfg config.Config
+	ai  *ai.Service
 }
 
-// NewService constructs a lookup Service.
+// NewService constructs a lookup Service with a shared AI extraction & settings service.
 func NewService(db *sql.DB, cfg config.Config) *Service {
 	return &Service{
 		db:  db,
 		cfg: cfg,
-		httpClient: &http.Client{
-			Timeout: 25 * time.Second,
-		},
+		ai:  ai.NewService(db, cfg),
 	}
+}
+
+// AI returns the underlying configurable AI provider service.
+func (s *Service) AI() *ai.Service {
+	return s.ai
 }
 
 // Search resolves local household products and imported Indian catalog drugs by text query and/or barcode.
@@ -237,112 +235,94 @@ func (s *Service) loadGroupIngredients(ctx context.Context, groupID int64) ([]mo
 	return out, rows.Err()
 }
 
-// IsLLMConfigured reports whether an OpenAI-compatible LLM endpoint and model are available.
+// IsLLMConfigured reports whether the active AI provider section/binding is ready.
 func (s *Service) IsLLMConfigured() bool {
-	base, _, mdl := s.llmSettings()
-	return base != "" && mdl != ""
+	return s.ai.IsReady(context.Background())
 }
 
-func (s *Service) llmSettings() (baseURL, apiKey, modelName string) {
-	baseURL = strings.TrimRight(s.cfg.LLMBaseURL, "/")
-	apiKey = s.cfg.LLMAPIKey
-	modelName = s.cfg.LLMModel
-
-	// Allow admin DB overrides in system_settings.
-	_ = s.db.QueryRow(`SELECT value FROM system_settings WHERE key = 'llm_base_url'`).Scan(&baseURL)
-	_ = s.db.QueryRow(`SELECT value FROM system_settings WHERE key = 'llm_api_key'`).Scan(&apiKey)
-	_ = s.db.QueryRow(`SELECT value FROM system_settings WHERE key = 'llm_model'`).Scan(&modelName)
-	return strings.TrimRight(strings.TrimSpace(baseURL), "/"), strings.TrimSpace(apiKey), strings.TrimSpace(modelName)
-}
-
-// SuggestWithLLM queries the configured OpenAI-compatible endpoint to resolve an Indian brand's composition.
+// SuggestWithLLM queries the configured AI backend to resolve an Indian brand's composition.
 func (s *Service) SuggestWithLLM(ctx context.Context, brandQuery string, categories []string) (Suggestion, error) {
-	baseURL, apiKey, modelName := s.llmSettings()
-	if baseURL == "" || modelName == "" {
-		return Suggestion{}, errors.New("LLM lookup is not configured (set LLM_BASE_URL and LLM_MODEL or configure in Admin Settings)")
-	}
-
-	catList := strings.Join(categories, ", ")
-	prompt := fmt.Sprintf(
-		`Identify the active pharmaceutical ingredients, exact strengths, dosage form, and best matching category for the Indian medicine brand "%s".
-Return ONLY valid JSON matching this schema:
-{"brand_name":"string","dosage_form":"Tablet|Capsule|Syrup|Drops|Ointment|Inhaler|Other","default_unit":"tablets|capsules|ml|bottles|tubes|sachets","suggested_category":"one of [%s]","ingredients":[{"name":"Generic Name","strength":"e.g. 650mg"}]}`,
-		strings.TrimSpace(brandQuery),
-		catList,
-	)
-
-	reqBody := map[string]any{
-		"model": modelName,
-		"temperature": 0.1,
-		"response_format": map[string]string{"type": "json_object"},
-		"messages": []map[string]string{
-			{"role": "system", "content": "You are a clinical pharmacology assistant specializing in Indian pharmaceutical brands. Output strict JSON only."},
-			{"role": "user", "content": prompt},
-		},
-	}
-
-	rawReq, err := json.Marshal(reqBody)
+	ext, err := s.ai.LookupBrandText(ctx, brandQuery, categories)
 	if err != nil {
 		return Suggestion{}, err
 	}
+	return Suggestion{
+		Source:            "llm",
+		BrandName:         ext.BrandName,
+		DosageForm:        ext.DosageForm,
+		DefaultUnit:       ext.DefaultUnit,
+		SuggestedCategory: ext.SuggestedCategory,
+		Ingredients:       ext.Ingredients,
+		CanonicalKey:      ext.CanonicalKey,
+		DisplayName:       ext.DisplayName,
+		Barcode:           ext.Barcode,
+	}, nil
+}
 
-	endpoint := baseURL + "/chat/completions"
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(rawReq))
+// ExtractFromMedia runs vision/document extraction and enriches gaps against the local catalog cache.
+func (s *Service) ExtractFromMedia(
+	ctx context.Context,
+	files []media.InputFile,
+	categories []string,
+) (ai.ExtractionResult, error) {
+	res, err := s.ai.ExtractFromMedia(ctx, files, categories)
 	if err != nil {
-		return Suggestion{}, err
-	}
-	req.Header.Set("Content-Type", "application/json")
-	if apiKey != "" {
-		req.Header.Set("Authorization", "Bearer "+apiKey)
+		return ai.ExtractionResult{}, err
 	}
 
-	res, err := s.httpClient.Do(req)
-	if err != nil {
-		return Suggestion{}, fmt.Errorf("call LLM endpoint: %w", err)
+	// Enrich partial OCR results using household products and the 3,700+ item local FTS5 catalog.
+	if res.BrandName != "" || res.Barcode != "" {
+		if localResp, sErr := s.Search(ctx, res.BrandName, res.Barcode); sErr == nil && len(localResp.Suggestions) > 0 {
+			for _, cand := range localResp.Suggestions {
+				if isStrongCatalogMatch(res.BrandName, res.Barcode, cand) {
+					res.CatalogMatched = true
+					if len(res.Ingredients) == 0 && len(cand.Ingredients) > 0 {
+						res.Ingredients = cand.Ingredients
+					}
+					if res.DosageForm == "" {
+						res.DosageForm = cand.DosageForm
+					}
+					if res.DefaultUnit == "" {
+						res.DefaultUnit = cand.DefaultUnit
+					}
+					if res.SuggestedCategory == "" {
+						res.SuggestedCategory = cand.SuggestedCategory
+					}
+					if res.Barcode == "" {
+						res.Barcode = cand.Barcode
+					}
+					break
+				}
+			}
+		}
 	}
-	defer res.Body.Close()
 
-	bodyBytes, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err != nil {
-		return Suggestion{}, err
-	}
-	if res.StatusCode < 200 || res.StatusCode >= 300 {
-		return Suggestion{}, fmt.Errorf("LLM returned HTTP %d: %s", res.StatusCode, strings.TrimSpace(string(bodyBytes)))
-	}
-
-	var chatResp struct {
-		Choices []struct {
-			Message struct {
-				Content string `json:"content"`
-			} `json:"message"`
-		} `json:"choices"`
-	}
-	if err := json.Unmarshal(bodyBytes, &chatResp); err != nil {
-		return Suggestion{}, fmt.Errorf("decode LLM response: %w", err)
-	}
-	if len(chatResp.Choices) == 0 {
-		return Suggestion{}, errors.New("LLM returned empty choices")
+	if res.SuggestedCategory != "" && len(categories) > 0 {
+		for _, c := range categories {
+			if strings.EqualFold(c, strings.TrimSpace(res.SuggestedCategory)) {
+				res.SuggestedCategory = c
+				break
+			}
+		}
 	}
 
-	content := strings.TrimSpace(chatResp.Choices[0].Message.Content)
-	content = strings.TrimPrefix(content, "```json")
-	content = strings.TrimPrefix(content, "```")
-	content = strings.TrimSuffix(content, "```")
-	content = strings.TrimSpace(content)
+	if canonKey, dispName, _, cErr := model.CanonicalizeComposition(res.Ingredients); cErr == nil {
+		res.CanonicalKey = canonKey
+		res.DisplayName = dispName
+	}
+	return res, nil
+}
 
-	var parsed Suggestion
-	if err := json.Unmarshal([]byte(content), &parsed); err != nil {
-		return Suggestion{}, fmt.Errorf("parse LLM JSON payload: %w", err)
+func isStrongCatalogMatch(brand, barcode string, cand Suggestion) bool {
+	if barcode != "" && cand.Barcode == barcode {
+		return true
 	}
-	parsed.Source = "llm"
-	if parsed.BrandName == "" {
-		parsed.BrandName = strings.TrimSpace(brandQuery)
+	b := strings.ToLower(strings.TrimSpace(brand))
+	cb := strings.ToLower(strings.TrimSpace(cand.BrandName))
+	if b == "" || cb == "" {
+		return false
 	}
-	if canonKey, dispName, _, err := model.CanonicalizeComposition(parsed.Ingredients); err == nil {
-		parsed.CanonicalKey = canonKey
-		parsed.DisplayName = dispName
-	}
-	return parsed, nil
+	return cb == b || strings.HasPrefix(cb, b+" ") || strings.HasPrefix(b, cb+" ")
 }
 
 // ParseCompositionRaw splits Indian catalog strings like "Amoxycillin (500mg) + Clavulanic Acid (125mg)".

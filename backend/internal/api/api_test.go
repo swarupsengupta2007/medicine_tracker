@@ -8,6 +8,7 @@ import (
 	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -455,5 +456,75 @@ func TestNotificationPatchCategoryAndGroupNotes(t *testing.T) {
 	router.ServeHTTP(rec, req)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("delete category failed: %d %s", rec.Code, rec.Body.String())
+	}
+}
+
+func TestBundledIndianCatalogCSVImportsAndSearches(t *testing.T) {
+	rawCSV, err := os.ReadFile("../../../catalog/indian_medicines_catalog.csv")
+	if err != nil {
+		t.Fatalf("read catalog csv: %v", err)
+	}
+	csvRecords, err := csv.NewReader(bytes.NewReader(rawCSV)).ReadAll()
+	if err != nil || len(csvRecords) < 100 {
+		t.Fatalf("unexpected csv rows len=%d err=%v", len(csvRecords), err)
+	}
+	expectedRows := len(csvRecords) - 1
+
+	router := newTestRouter(t)
+	rec := httptest.NewRecorder()
+	router.ServeHTTP(rec, httptest.NewRequest(
+		http.MethodPost,
+		"/api/v1/setup",
+		strings.NewReader(`{"username":"admin","display_name":"Admin","password":"password123"}`),
+	))
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("setup failed: %d", rec.Code)
+	}
+	adminCookie := rec.Result().Cookies()[0]
+
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+	fw, err := mw.CreateFormFile("file", "indian_medicines_catalog.csv")
+	if err != nil {
+		t.Fatalf("create form file: %v", err)
+	}
+	_, _ = fw.Write(rawCSV)
+	_ = mw.Close()
+
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/catalog/import", &body)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.AddCookie(adminCookie)
+	rec = httptest.NewRecorder()
+	router.ServeHTTP(rec, req)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("catalog import failed: %d %s", rec.Code, rec.Body.String())
+	}
+
+	var importRes struct {
+		Imported int `json:"imported"`
+		Skipped  int `json:"skipped"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &importRes); err != nil {
+		t.Fatalf("decode import response: %v", err)
+	}
+	if importRes.Skipped != 0 || importRes.Imported != expectedRows {
+		t.Fatalf("expected imported=%d skipped=0, got %+v", expectedRows, importRes)
+	}
+
+	for _, q := range []string{"Dolo", "Pan-D", "Azithral", "Augmentin"} {
+		req = httptest.NewRequest(http.MethodGet, "/api/v1/lookup?q="+q, nil)
+		req.AddCookie(adminCookie)
+		rec = httptest.NewRecorder()
+		router.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("lookup %q failed: %d", q, rec.Code)
+		}
+		var lr lookup.Response
+		if err := json.Unmarshal(rec.Body.Bytes(), &lr); err != nil || len(lr.Suggestions) == 0 {
+			t.Fatalf("expected suggestions for %q, got len=%d err=%v", q, len(lr.Suggestions), err)
+		}
+		if len(lr.Suggestions[0].Ingredients) == 0 || lr.Suggestions[0].CanonicalKey == "" {
+			t.Fatalf("expected parsed ingredients + canonical key for %q, got %+v", q, lr.Suggestions[0])
+		}
 	}
 }
