@@ -51,6 +51,16 @@ func (s *Server) handleTestAIProvider(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, outcome)
 }
 
+func (s *Server) handleProbeAIModels(w http.ResponseWriter, r *http.Request) {
+	var req ai.ProbeModelsRequest
+	if err := decodeJSON(r, &req); err != nil {
+		writeError(w, http.StatusBadRequest, "invalid model probe request payload")
+		return
+	}
+	outcome := s.lookup.AI().ProbeModels(r.Context(), req)
+	writeJSON(w, http.StatusOK, outcome)
+}
+
 func (s *Server) handleLookupImage(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, media.MaxTotalUploadBytes+(2<<20))
 	if err := r.ParseMultipartForm(media.MaxTotalUploadBytes); err != nil {

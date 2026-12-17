@@ -103,13 +103,7 @@ func startRPCPeer(
 	cmd.Dir = cwd
 	configureSubprocessGroup(cmd)
 	if len(extraEnv) > 0 {
-		env := os.Environ()
-		for k, v := range extraEnv {
-			if strings.TrimSpace(v) != "" {
-				env = append(env, k+"="+v)
-			}
-		}
-		cmd.Env = env
+		cmd.Env = mergeEnvVars(os.Environ(), extraEnv)
 	}
 
 	stdin, err := cmd.StdinPipe()
@@ -618,9 +612,31 @@ func acpInitializeParams() map[string]any {
 	}
 }
 
+func mergeEnvVars(base []string, overrides map[string]string) []string {
+	if len(overrides) == 0 {
+		return base
+	}
+	out := make([]string, 0, len(base)+len(overrides))
+	for _, entry := range base {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if val, overridden := overrides[k]; overridden && strings.TrimSpace(val) != "" {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	for k, v := range overrides {
+		if strings.TrimSpace(v) != "" {
+			out = append(out, k+"="+v)
+		}
+	}
+	return out
+}
+
 func acpEnvMap(cfg ACPProviderConfig) map[string]string {
-	if cfg.ID == ACPCodex && strings.TrimSpace(cfg.EnvHome) != "" {
-		return map[string]string{"CODEX_HOME": strings.TrimSpace(cfg.EnvHome)}
+	if cfg.ID == ACPCodex {
+		return codexEnvMap(cfg)
 	}
 	return nil
 }

@@ -18,7 +18,7 @@ func TestAISettingsAndImageExtractionWithCatalogEnrichment(t *testing.T) {
 	// Mock OpenAI vision endpoint returning Brand + Expiry + Batch without ingredients.
 	mockVision := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"brand_name\":\"Dolo 650\",\"manufacturer\":\"Micro Labs\",\"dosage_form\":\"Tablet\",\"default_unit\":\"tablets\",\"pack_size\":15,\"suggested_category\":\"\",\"expiry\":\"EXP AUG 27\",\"batch_number\":\"DL99\",\"barcode\":\"\",\"ingredients\":[],\"notes\":\"Store below 30C\",\"confidence\":\"high\"}"}}]}`))
+		_, _ = w.Write([]byte(`{"choices":[{"message":{"content":"{\"brand_name\":\"Dolo 650\",\"manufacturer\":\"Micro Labs\",\"dosage_form\":\"Tablet\",\"default_unit\":\"tablets\",\"pack_size\":15,\"remaining_quantity\":11,\"suggested_category\":\"\",\"expiry\":\"EXP AUG 27\",\"batch_number\":\"DL99\",\"barcode\":\"\",\"ingredients\":[],\"notes\":\"11 of 15 remaining\",\"confidence\":\"high\"}"}}]}`))
 	}))
 	defer mockVision.Close()
 
@@ -140,6 +140,9 @@ func TestAISettingsAndImageExtractionWithCatalogEnrichment(t *testing.T) {
 	if !ext.CatalogMatched || ext.BrandName != "Dolo 650" || ext.Expiry != "08/2027" || ext.BatchNumber != "DL99" {
 		t.Fatalf("unexpected extraction result: %+v", ext)
 	}
+	if ext.PackSize != 15 || ext.RemainingQuantity == nil || *ext.RemainingQuantity != 11 {
+		t.Fatalf("expected pack_size 15 and remaining_quantity 11, got pack=%v rem=%v", ext.PackSize, ext.RemainingQuantity)
+	}
 	if ext.SuggestedCategory != "Pain & Fever" || ext.CanonicalKey != "paracetamol:650mg" {
 		t.Fatalf("expected catalog enrichment of category/composition, got %+v", ext)
 	}
@@ -174,6 +177,7 @@ func TestAISettingsAndImageExtractionWithCatalogEnrichment(t *testing.T) {
 		{http.MethodGet, "/api/v1/admin/ai/settings"},
 		{http.MethodPatch, "/api/v1/admin/ai/settings"},
 		{http.MethodPost, "/api/v1/admin/ai/test"},
+		{http.MethodPost, "/api/v1/admin/ai/models"},
 		{http.MethodPost, "/api/v1/lookup/image"},
 	} {
 		r := httptest.NewRequest(tc.method, tc.path, nil)
@@ -183,5 +187,25 @@ func TestAISettingsAndImageExtractionWithCatalogEnrichment(t *testing.T) {
 		if w.Code != http.StatusForbidden {
 			t.Fatalf("expected 403 for viewer on %s %s, got %d", tc.method, tc.path, w.Code)
 		}
+	}
+
+	// 8. Verify non-Codex POST /admin/ai/models request returns clean JSON outcome without error.
+	probeModelsBody, _ := json.Marshal(map[string]any{
+		"section":  "acp",
+		"provider": "grok",
+	})
+	pmReq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/ai/models", bytes.NewReader(probeModelsBody))
+	pmReq.AddCookie(adminCookie)
+	pmRec := httptest.NewRecorder()
+	router.ServeHTTP(pmRec, pmReq)
+	if pmRec.Code != http.StatusOK {
+		t.Fatalf("POST /admin/ai/models returned %d: %s", pmRec.Code, pmRec.Body.String())
+	}
+	var pmOutcome ai.TestOutcome
+	if err := json.Unmarshal(pmRec.Body.Bytes(), &pmOutcome); err != nil {
+		t.Fatalf("decode probe models response: %v", err)
+	}
+	if pmOutcome.OK || pmOutcome.Provider != "grok" {
+		t.Fatalf("unexpected non-Codex probe models outcome: %+v", pmOutcome)
 	}
 }

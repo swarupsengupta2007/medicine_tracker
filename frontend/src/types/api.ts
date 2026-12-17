@@ -244,6 +244,36 @@ export interface LocalCLIProbe {
   version?: string;
 }
 
+export interface ProbedModel {
+  id: string;
+  display_name: string;
+  description?: string;
+  is_default?: boolean;
+  hidden?: boolean;
+  supports_image: boolean;
+  input_modalities?: string[];
+  default_reasoning_effort?: string;
+  supported_efforts?: string[];
+  upgrade_model?: string;
+}
+
+export interface ProbedModelCatalog {
+  provider: ACPProviderID;
+  probed_at?: string;
+  account_info?: string;
+  user_agent?: string;
+  models: ProbedModel[];
+}
+
+export interface ProbeModelsRequest {
+  section: AISection;
+  provider: string;
+  binding_mode?: BindingMode;
+  command?: string;
+  args?: string[];
+  env_home?: string;
+}
+
 export interface AISettingsPayload {
   active_section: AISection;
   active_api_provider: APIProviderID;
@@ -257,6 +287,7 @@ export interface AISettingsPayload {
   api_catalog: APIProviderMeta[];
   acp_catalog: ACPProviderMeta[];
   cli_probes: LocalCLIProbe[];
+  probed_catalogs?: Partial<Record<ACPProviderID, ProbedModelCatalog>>;
 }
 
 export interface APIProviderUpdate {
@@ -284,6 +315,10 @@ export interface AITestOutcome {
   model?: string;
   detail: string;
   latency_ms: number;
+  account_info?: string;
+  probed_at?: string;
+  user_agent?: string;
+  models?: ProbedModel[];
 }
 
 export interface ImageExtractionResult {
@@ -295,6 +330,7 @@ export interface ImageExtractionResult {
   dosage_form?: string;
   default_unit?: string;
   pack_size?: number;
+  remaining_quantity?: number | null;
   suggested_category?: string;
   expiry?: string;
   batch_number?: string;

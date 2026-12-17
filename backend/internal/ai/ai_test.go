@@ -39,6 +39,7 @@ func TestParseExtractionJSONAndExpiryNormalization(t *testing.T) {
 		"dosage_form": "Tablet",
 		"default_unit": "tablets",
 		"pack_size": "10 tabs",
+		"remaining_quantity": 7,
 		"suggested_category": "Antibiotics",
 		"expiry": "EXP AUG 27",
 		"batch_number": "A123B",
@@ -63,11 +64,43 @@ func TestParseExtractionJSONAndExpiryNormalization(t *testing.T) {
 	if res.PackSize != 10 {
 		t.Fatalf("expected pack_size 10, got %v", res.PackSize)
 	}
+	if res.RemainingQuantity == nil || *res.RemainingQuantity != 7 {
+		t.Fatalf("expected remaining_quantity 7, got %v", res.RemainingQuantity)
+	}
 	if res.BatchNumber != "A123B" || res.Confidence != "high" {
 		t.Fatalf("unexpected batch/confidence: %+v", res)
 	}
 	if res.CanonicalKey == "" || len(res.Ingredients) != 2 {
 		t.Fatalf("expected 2 canonicalized ingredients, got %+v", res)
+	}
+
+	// Verify 0 (empty strip), null, and negative remaining_quantity edge cases.
+	zeroRes, err := ParseExtractionJSON(`{"brand_name":"Dolo 650","pack_size":15,"remaining_quantity":0}`)
+	if err != nil || zeroRes.RemainingQuantity == nil || *zeroRes.RemainingQuantity != 0 {
+		t.Fatalf("expected zero remaining_quantity preserved as pointer to 0, got %+v err=%v", zeroRes.RemainingQuantity, err)
+	}
+	nullRes, err := ParseExtractionJSON(`{"brand_name":"Dolo 650","pack_size":15,"remaining_quantity":null}`)
+	if err != nil || nullRes.RemainingQuantity != nil {
+		t.Fatalf("expected null remaining_quantity -> nil, got %+v err=%v", nullRes.RemainingQuantity, err)
+	}
+	negRes, err := ParseExtractionJSON(`{"brand_name":"Dolo 650","pack_size":15,"remaining_quantity":-2}`)
+	if err != nil || negRes.RemainingQuantity != nil {
+		t.Fatalf("expected negative remaining_quantity -> nil, got %+v err=%v", negRes.RemainingQuantity, err)
+	}
+
+	// Verify strict outputSchema includes remaining_quantity cleanly in required + properties.
+	schema := MedicineExtractionJSONSchema()
+	reqFields, _ := schema["required"].([]string)
+	hasReq := false
+	for _, f := range reqFields {
+		if f == "remaining_quantity" {
+			hasReq = true
+			break
+		}
+	}
+	props, _ := schema["properties"].(map[string]any)
+	if !hasReq || props["remaining_quantity"] == nil {
+		t.Fatalf("expected remaining_quantity in MedicineExtractionJSONSchema required & properties")
 	}
 }
 
@@ -302,9 +335,11 @@ func TestSection2ACPAndCodexStdioBindings(t *testing.T) {
 
 	// 2. Test Codex App-Server stdio JSON-RPC binding (initialize -> initialized -> thread/start -> turn/start localImage)
 	codexID := ACPCodex
+	effortMax := "max"
 	_, err = svc.UpdateSettings(context.Background(), SettingsUpdate{
 		ActiveSection:     &sec,
 		ActiveACPProvider: &codexID,
+		ReasoningEffort:   &effortMax,
 		ACPProviders: map[ACPProviderID]ACPProviderConfig{
 			ACPCodex: {
 				ID:          ACPCodex,
@@ -318,6 +353,49 @@ func TestSection2ACPAndCodexStdioBindings(t *testing.T) {
 	if err != nil {
 		t.Fatalf("UpdateSettings Codex: %v", err)
 	}
+
+	// Probe Codex app-server (initialize -> account/read -> paginated model/list).
+	codexProbe := svc.TestBackend(context.Background(), SectionACP, string(ACPCodex))
+	if !codexProbe.OK || !strings.Contains(codexProbe.AccountInfo, "ChatGPT Plus") {
+		t.Fatalf("expected Codex probe OK with ChatGPT Plus account info, got %+v", codexProbe)
+	}
+	if len(codexProbe.Models) != 3 {
+		t.Fatalf("expected 3 paginated probed models, got %d (%+v)", len(codexProbe.Models), codexProbe.Models)
+	}
+	if !codexProbe.Models[0].IsDefault || !codexProbe.Models[0].SupportsImage || len(codexProbe.Models[0].SupportedEfforts) != 3 {
+		t.Fatalf("unexpected primary Codex probed model metadata: %+v", codexProbe.Models[0])
+	}
+	if codexProbe.Models[1].SupportsImage {
+		t.Fatalf("expected text-only model SupportsImage=false, got %+v", codexProbe.Models[1])
+	}
+	if !codexProbe.Models[2].Hidden || codexProbe.Models[2].UpgradeModel != "gpt-6.3-astra" {
+		t.Fatalf("expected hidden upgrade metadata on model 3, got %+v", codexProbe.Models[2])
+	}
+
+	// Verify cached probed_catalogs persisted onto Settings() view.
+	settingsView, err := svc.Settings(context.Background())
+	if err != nil {
+		t.Fatalf("Settings() after probe: %v", err)
+	}
+	if cached, ok := settingsView.ProbedCatalogs[ACPCodex]; !ok || len(cached.Models) != 3 {
+		t.Fatalf("expected persisted ProbedCatalogs[codex] with 3 models, got %+v", settingsView.ProbedCatalogs)
+	}
+
+	// Verify unauthenticated Codex reports probe failure cleanly instead of passing initialize blindly.
+	t.Setenv("CODEX_HOME", "/nonexistent-preexisting-home")
+	t.Setenv("MOCK_CODEX_UNAUTH", "1")
+	draftUnauthHome := "/tmp/unauthenticated-codex-home"
+	unauthRes := svc.ProbeModels(context.Background(), ProbeModelsRequest{
+		Section:  SectionACP,
+		Provider: string(ACPCodex),
+		EnvHome:  &draftUnauthHome,
+	})
+	if unauthRes.OK || !strings.Contains(unauthRes.Detail, "not authenticated") {
+		t.Fatalf("expected unauthenticated Codex probe failure, got %+v", unauthRes)
+	}
+	t.Setenv("MOCK_CODEX_UNAUTH", "")
+
+	// Restore normal CODEX_HOME extraction check.
 	codexExt, err := svc.ExtractFromMedia(context.Background(), []media.InputFile{
 		{Name: "codex_pack.png", Data: pngBytes},
 	}, []string{"Stomach & Digestion"})
@@ -438,10 +516,105 @@ func TestHelperStdioAgent(t *testing.T) {
 				writeLine(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      req.ID,
-					"result":  map[string]any{"userAgent": "codex-mock/0.177"},
+					"result":  map[string]any{"userAgent": "codex-mock/0.178"},
 				})
 			case "initialized":
 				sawInitialized = true
+			case "account/read":
+				if os.Getenv("MOCK_CODEX_UNAUTH") == "1" {
+					// Ensure CODEX_HOME override replaced preexisting env rather than appending a duplicate.
+					if os.Getenv("CODEX_HOME") != "/tmp/unauthenticated-codex-home" {
+						writeLine(map[string]any{
+							"jsonrpc": "2.0",
+							"id":      req.ID,
+							"error":   map[string]any{"code": -32000, "message": "CODEX_HOME override failed: " + os.Getenv("CODEX_HOME")},
+						})
+						continue
+					}
+					writeLine(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"account":            nil,
+							"requiresOpenaiAuth": true,
+						},
+					})
+					continue
+				}
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"account": map[string]any{
+							"type":     "chatgpt",
+							"email":    "tester@example.com",
+							"planType": "plus",
+						},
+						"requiresOpenaiAuth": true,
+					},
+				})
+			case "model/list":
+				var p struct {
+					Cursor string `json:"cursor"`
+				}
+				_ = json.Unmarshal(req.Params, &p)
+				if p.Cursor == "" {
+					writeLine(map[string]any{
+						"jsonrpc": "2.0",
+						"id":      req.ID,
+						"result": map[string]any{
+							"data": []map[string]any{
+								{
+									"id":                     "gpt-6.3-astra",
+									"model":                  "gpt-6.3-astra",
+									"displayName":            "GPT-6.3-Astra",
+									"description":            "Flagship vision model",
+									"hidden":                 false,
+									"isDefault":              true,
+									"inputModalities":        []string{"text", "image"},
+									"defaultReasoningEffort": "low",
+									"supportedReasoningEfforts": []map[string]string{
+										{"reasoningEffort": "low", "description": "Fast"},
+										{"reasoningEffort": "medium", "description": "Balanced"},
+										{"reasoningEffort": "high", "description": "Deep"},
+									},
+								},
+								{
+									"id":                     "codex-text-only",
+									"model":                  "codex-text-only",
+									"displayName":            "Codex Text Only",
+									"description":            "Text-only helper",
+									"hidden":                 false,
+									"isDefault":              false,
+									"inputModalities":        []string{"text"},
+									"defaultReasoningEffort": "low",
+								},
+							},
+							"nextCursor": "page2",
+						},
+					})
+					continue
+				}
+				writeLine(map[string]any{
+					"jsonrpc": "2.0",
+					"id":      req.ID,
+					"result": map[string]any{
+						"data": []map[string]any{
+							{
+								"id":                     "gpt-5.6-luna",
+								"model":                  "gpt-5.6-luna",
+								"displayName":            "GPT-5.6-Luna",
+								"description":            "Legacy model",
+								"hidden":                 true,
+								"isDefault":              false,
+								"upgrade":                "gpt-6.3-astra",
+								"inputModalities":        []string{"text", "image"},
+								"defaultReasoningEffort": "medium",
+							},
+						},
+						"nextCursor": nil,
+					},
+				})
 			case "thread/start":
 				if !sawInitialized {
 					writeLine(map[string]any{

@@ -226,6 +226,39 @@ type LocalCLIProbe struct {
 	Version      string        `json:"version,omitempty"`
 }
 
+// ProbedModel represents a model dynamically discovered from a local CLI runtime (e.g. `codex app-server`).
+type ProbedModel struct {
+	ID                     string   `json:"id"`
+	DisplayName            string   `json:"display_name"`
+	Description            string   `json:"description,omitempty"`
+	IsDefault              bool     `json:"is_default,omitempty"`
+	Hidden                 bool     `json:"hidden,omitempty"`
+	SupportsImage          bool     `json:"supports_image"`
+	InputModalities        []string `json:"input_modalities,omitempty"`
+	DefaultReasoningEffort string   `json:"default_reasoning_effort,omitempty"`
+	SupportedEfforts       []string `json:"supported_efforts,omitempty"`
+	UpgradeModel           string   `json:"upgrade_model,omitempty"`
+}
+
+// ProbedModelCatalog caches discovered models and auth metadata for a CLI provider.
+type ProbedModelCatalog struct {
+	Provider    ACPProviderID `json:"provider"`
+	ProbedAt    string        `json:"probed_at,omitempty"`
+	AccountInfo string        `json:"account_info,omitempty"`
+	UserAgent   string        `json:"user_agent,omitempty"`
+	Models      []ProbedModel `json:"models"`
+}
+
+// ProbeModelsRequest configures an on-demand model catalog probe for a CLI backend.
+type ProbeModelsRequest struct {
+	Section     Section     `json:"section"`
+	Provider    string      `json:"provider"`
+	BindingMode BindingMode `json:"binding_mode,omitempty"`
+	Command     string      `json:"command,omitempty"`
+	Args        []string    `json:"args,omitempty"`
+	EnvHome     *string     `json:"env_home,omitempty"`
+}
+
 // StoredConfig holds the full AI configuration persisted across system_settings.
 type StoredConfig struct {
 	ActiveSection     Section                             `json:"active_section"`
@@ -240,11 +273,12 @@ type StoredConfig struct {
 // SettingsPayload is returned to the Admin Settings page (with secrets masked and catalogs attached).
 type SettingsPayload struct {
 	StoredConfig
-	LegacyCompatible bool              `json:"legacy_compatible"`
-	Ready            bool              `json:"ready"`
-	APICatalog       []APIProviderMeta `json:"api_catalog"`
-	ACPCatalog       []ACPProviderMeta `json:"acp_catalog"`
-	CLIProbes        []LocalCLIProbe   `json:"cli_probes"`
+	LegacyCompatible bool                                 `json:"legacy_compatible"`
+	Ready            bool                                 `json:"ready"`
+	APICatalog       []APIProviderMeta                    `json:"api_catalog"`
+	ACPCatalog       []ACPProviderMeta                    `json:"acp_catalog"`
+	CLIProbes        []LocalCLIProbe                      `json:"cli_probes"`
+	ProbedCatalogs   map[ACPProviderID]ProbedModelCatalog `json:"probed_catalogs,omitempty"`
 }
 
 // SettingsUpdate carries partial updates from the Admin Settings UI.
@@ -277,6 +311,7 @@ type ExtractionResult struct {
 	DosageForm        string                  `json:"dosage_form,omitempty"`
 	DefaultUnit       string                  `json:"default_unit,omitempty"`
 	PackSize          float64                 `json:"pack_size,omitempty"`
+	RemainingQuantity *float64                `json:"remaining_quantity,omitempty"`
 	SuggestedCategory string                  `json:"suggested_category,omitempty"`
 	Expiry            string                  `json:"expiry,omitempty"`
 	BatchNumber       string                  `json:"batch_number,omitempty"`

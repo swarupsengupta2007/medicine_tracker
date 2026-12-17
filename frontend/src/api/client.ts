@@ -19,6 +19,7 @@ import type {
   LookupSuggestion,
   NotificationChannel,
   PasskeyInfo,
+  ProbeModelsRequest,
   Role,
   User,
 } from '../types/api';
@@ -284,5 +285,10 @@ export const api = {
     request<AITestOutcome>('/admin/ai/test', {
       method: 'POST',
       body: JSON.stringify({ section, provider }),
+    }),
+  probeAIModels: (body: ProbeModelsRequest) =>
+    request<AITestOutcome>('/admin/ai/models', {
+      method: 'POST',
+      body: JSON.stringify(body),
     }),
 };

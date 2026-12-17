@@ -124,6 +124,7 @@ func NewRouter(
 				admins.Get("/admin/ai/settings", s.handleGetAISettings)
 				admins.Patch("/admin/ai/settings", s.handleUpdateAISettings)
 				admins.Post("/admin/ai/test", s.handleTestAIProvider)
+				admins.Post("/admin/ai/models", s.handleProbeAIModels)
 				admins.Get("/admin/backup.db", s.handleDownloadDBBackup)
 			})
 		})

@@ -12,6 +12,7 @@ import {
   XCircle,
 } from 'lucide-react';
 import { api } from '../api/client';
+import { CodexModelPicker } from './CodexModelPicker';
 import type {
   ACPProviderConfig,
   ACPProviderID,
@@ -22,6 +23,7 @@ import type {
   APIProviderID,
   APIProviderUpdate,
   BindingMode,
+  ProbedModelCatalog,
 } from '../types/api';
 
 interface AISettingsSectionProps {
@@ -71,7 +73,10 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
   const [expandedAcp, setExpandedAcp] = useState<ACPProviderID | null>('codex');
   const [saving, setSaving] = useState(false);
   const [testingKey, setTestingKey] = useState<string | null>(null);
+  const [probingModelsKey, setProbingModelsKey] = useState<string | null>(null);
   const [testResults, setTestResults] = useState<Record<string, AITestOutcome>>({});
+  const [probedCatalogs, setProbedCatalogs] = useState<Partial<Record<ACPProviderID, ProbedModelCatalog>>>({});
+  const [modelProbeErrors, setModelProbeErrors] = useState<Partial<Record<ACPProviderID, string>>>({});
 
   function hydrate(data: AISettingsPayload) {
     setPayload(data);
@@ -82,6 +87,7 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
     setTimeoutSeconds(data.timeout_seconds || 90);
     setApiDrafts({ ...data.api_providers });
     setAcpDrafts({ ...data.acp_providers });
+    setProbedCatalogs(data.probed_catalogs ?? {});
 
     const nextArgs: Partial<Record<ACPProviderID, string>> = {};
     for (const meta of data.acp_catalog) {
@@ -170,6 +176,24 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
       await saveAll();
       const outcome = await api.testAIProvider(section, providerId);
       setTestResults((prev) => ({ ...prev, [key]: outcome }));
+      if (section === 'acp') {
+        const acpId = providerId as ACPProviderID;
+        if (outcome.ok && outcome.models && outcome.models.length > 0) {
+          setProbedCatalogs((prev) => ({
+            ...prev,
+            [acpId]: {
+              provider: acpId,
+              probed_at: outcome.probed_at,
+              account_info: outcome.account_info,
+              user_agent: outcome.user_agent,
+              models: outcome.models ?? [],
+            },
+          }));
+          setModelProbeErrors((prev) => ({ ...prev, [acpId]: '' }));
+        } else if (!outcome.ok && acpId === 'codex') {
+          setModelProbeErrors((prev) => ({ ...prev, [acpId]: outcome.detail }));
+        }
+      }
     } catch (err) {
       setTestResults((prev) => ({
         ...prev,
@@ -183,6 +207,45 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
       }));
     } finally {
       setTestingKey(null);
+    }
+  }
+
+  async function probeAcpModels(providerId: ACPProviderID) {
+    const key = `acp:${providerId}`;
+    setProbingModelsKey(key);
+    setModelProbeErrors((prev) => ({ ...prev, [providerId]: '' }));
+    try {
+      const draft = acpDrafts[providerId];
+      const rawArgs = (argsStrings[providerId] ?? '').trim();
+      const outcome = await api.probeAIModels({
+        section: 'acp',
+        provider: providerId,
+        binding_mode: draft?.binding_mode,
+        command: draft?.command,
+        args: rawArgs ? rawArgs.split(/\s+/) : [],
+        env_home: draft?.env_home ?? '',
+      });
+      if (!outcome.ok) {
+        setModelProbeErrors((prev) => ({ ...prev, [providerId]: outcome.detail }));
+      } else {
+        setProbedCatalogs((prev) => ({
+          ...prev,
+          [providerId]: {
+            provider: providerId,
+            probed_at: outcome.probed_at,
+            account_info: outcome.account_info,
+            user_agent: outcome.user_agent,
+            models: outcome.models ?? [],
+          },
+        }));
+      }
+    } catch (err) {
+      setModelProbeErrors((prev) => ({
+        ...prev,
+        [providerId]: err instanceof Error ? err.message : 'Model probe failed',
+      }));
+    } finally {
+      setProbingModelsKey(null);
     }
   }
 
@@ -232,8 +295,13 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
             >
               <option value="low">low (recommended for cheap OCR)</option>
               <option value="none">none (fastest, zero thinking tokens)</option>
+              <option value="minimal">minimal</option>
               <option value="medium">medium (handwritten/blurry strips)</option>
               <option value="high">high</option>
+              <option value="xhigh">xhigh (Codex extra high)</option>
+              <option value="max">max (Codex maximum)</option>
+              <option value="ultra">ultra (Codex ultra)</option>
+              <option value="persistent">persistent (Codex persistent)</option>
             </select>
           </div>
           <div>
@@ -365,6 +433,7 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
               Local stdio bindings inspired by t3-code: Codex, Claude Code, Grok Build, Antigravity, OpenCode. Selected:{' '}
               <strong>
                 {payload.acp_catalog.find((c) => c.id === activeAcp)?.label ?? activeAcp}
+                {acpDrafts[activeAcp]?.model ? ` (${acpDrafts[activeAcp]?.model})` : ''}
               </strong>
             </p>
           </button>
@@ -676,6 +745,11 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
                           </div>
 
                           <div className="flex items-center gap-2">
+                            {draft.model && (
+                              <span className="text-[11px] text-slate-600 hidden md:inline truncate max-w-[160px] bg-slate-100 px-1.5 py-0.5 rounded">
+                                {draft.model}
+                              </span>
+                            )}
                             <code className="text-[11px] text-slate-500 hidden sm:inline bg-slate-100 px-1.5 py-0.5 rounded">
                               {draft.binding_mode}
                             </code>
@@ -742,55 +816,129 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
                                 </select>
                               </div>
 
-                              <div>
-                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  Model Override (optional)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={draft.model}
-                                  onChange={(e) =>
-                                    setAcpDrafts((prev) => ({
-                                      ...prev,
-                                      [meta.id]: { ...draft, model: e.target.value },
-                                    }))
-                                  }
-                                  placeholder="Leave blank for CLI default model"
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
-                                />
-                              </div>
+                              {meta.id === 'codex' ? (
+                                <>
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      Executable Command / Path
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={draft.command}
+                                      onChange={(e) =>
+                                        setAcpDrafts((prev) => ({
+                                          ...prev,
+                                          [meta.id]: { ...draft, command: e.target.value },
+                                        }))
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                                    />
+                                  </div>
 
-                              <div>
-                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  Executable Command / Path
-                                </label>
-                                <input
-                                  type="text"
-                                  value={draft.command}
-                                  onChange={(e) =>
-                                    setAcpDrafts((prev) => ({
-                                      ...prev,
-                                      [meta.id]: { ...draft, command: e.target.value },
-                                    }))
-                                  }
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
-                                />
-                              </div>
+                                  <CodexModelPicker
+                                    value={draft.model}
+                                    onChange={(modelId) =>
+                                      setAcpDrafts((prev) => ({
+                                        ...prev,
+                                        [meta.id]: { ...draft, model: modelId },
+                                      }))
+                                    }
+                                    reasoningEffort={reasoningEffort}
+                                    onEffortChange={setReasoningEffort}
+                                    catalog={probedCatalogs.codex}
+                                    probing={probingModelsKey === `acp:${meta.id}`}
+                                    probeError={modelProbeErrors.codex}
+                                    cliInstalled={probe?.installed}
+                                    isExpanded={isOpen}
+                                    onProbeModels={() => probeAcpModels('codex')}
+                                  />
 
-                              <div>
-                                <label className="block text-[11px] font-medium text-slate-600 mb-1">
-                                  CLI Arguments (space-separated)
-                                </label>
-                                <input
-                                  type="text"
-                                  value={argsStrings[meta.id] ?? ''}
-                                  onChange={(e) =>
-                                    setArgsStrings((prev) => ({ ...prev, [meta.id]: e.target.value }))
-                                  }
-                                  placeholder="e.g. acp or agent stdio"
-                                  className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
-                                />
-                              </div>
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      CLI Arguments (space-separated)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={argsStrings[meta.id] ?? ''}
+                                      onChange={(e) =>
+                                        setArgsStrings((prev) => ({ ...prev, [meta.id]: e.target.value }))
+                                      }
+                                      placeholder="e.g. app-server -c thread_unload_delay_secs=0"
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      CODEX_HOME (service uses env if blank)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={draft.env_home ?? ''}
+                                      onChange={(e) =>
+                                        setAcpDrafts((prev) => ({
+                                          ...prev,
+                                          [meta.id]: { ...draft, env_home: e.target.value },
+                                        }))
+                                      }
+                                      placeholder="default /var/lib/medtracker/.codex or ~/.codex"
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                                    />
+                                  </div>
+                                </>
+                              ) : (
+                                <>
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      Model Override (optional)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={draft.model}
+                                      onChange={(e) =>
+                                        setAcpDrafts((prev) => ({
+                                          ...prev,
+                                          [meta.id]: { ...draft, model: e.target.value },
+                                        }))
+                                      }
+                                      placeholder="Leave blank for CLI default model"
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs"
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      Executable Command / Path
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={draft.command}
+                                      onChange={(e) =>
+                                        setAcpDrafts((prev) => ({
+                                          ...prev,
+                                          [meta.id]: { ...draft, command: e.target.value },
+                                        }))
+                                      }
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                                    />
+                                  </div>
+
+                                  <div>
+                                    <label className="block text-[11px] font-medium text-slate-600 mb-1">
+                                      CLI Arguments (space-separated)
+                                    </label>
+                                    <input
+                                      type="text"
+                                      value={argsStrings[meta.id] ?? ''}
+                                      onChange={(e) =>
+                                        setArgsStrings((prev) => ({ ...prev, [meta.id]: e.target.value }))
+                                      }
+                                      placeholder="e.g. acp or agent stdio"
+                                      className="w-full rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-mono"
+                                    />
+                                  </div>
+                                </>
+                              )}
                             </div>
 
                             <div className="flex flex-wrap items-center justify-between gap-3">
@@ -807,24 +955,6 @@ export function AISettingsSection({ onStatus, onError }: AISettingsSectionProps)
                                 />
                                 Force ACP image blocks even if agent reports promptCapabilities.image=false (required for Grok CLI)
                               </label>
-
-                              {meta.id === 'codex' && (
-                                <div className="flex items-center gap-2">
-                                  <label className="text-[11px] text-slate-600">CODEX_HOME:</label>
-                                  <input
-                                    type="text"
-                                    value={draft.env_home ?? ''}
-                                    onChange={(e) =>
-                                      setAcpDrafts((prev) => ({
-                                        ...prev,
-                                        [meta.id]: { ...draft, env_home: e.target.value },
-                                      }))
-                                    }
-                                    placeholder="default ~/.codex"
-                                    className="rounded-lg border border-slate-300 bg-white px-2 py-1 text-xs w-44"
-                                  />
-                                </div>
-                              )}
                             </div>
 
                             {testOutcome && <TestOutcomeBanner outcome={testOutcome} />}

@@ -15,12 +15,16 @@ import (
 
 // TestOutcome describes a live backend connectivity or CLI initialization check result.
 type TestOutcome struct {
-	OK        bool    `json:"ok"`
-	Section   Section `json:"section"`
-	Provider  string  `json:"provider"`
-	Model     string  `json:"model,omitempty"`
-	Detail    string  `json:"detail"`
-	LatencyMs int64   `json:"latency_ms"`
+	OK          bool          `json:"ok"`
+	Section     Section       `json:"section"`
+	Provider    string        `json:"provider"`
+	Model       string        `json:"model,omitempty"`
+	Detail      string        `json:"detail"`
+	LatencyMs   int64         `json:"latency_ms"`
+	AccountInfo string        `json:"account_info,omitempty"`
+	ProbedAt    string        `json:"probed_at,omitempty"`
+	UserAgent   string        `json:"user_agent,omitempty"`
+	Models      []ProbedModel `json:"models,omitempty"`
 }
 
 // Service executes medicine image/PDF extraction and brand lookups across Section 1 (API) & Section 2 (ACP CLIs).
@@ -233,11 +237,13 @@ func (s *Service) TestBackend(
 			return TestOutcome{OK: false, Section: SectionACP, Provider: providerID, Detail: "unknown ACP provider"}
 		}
 
+		if (id == ACPCodex && acpCfg.BindingMode != ModeACP) || acpCfg.BindingMode == ModeCodexAppServer {
+			return s.executeCodexProbe(testCtx, ctx, id, acpCfg, start)
+		}
+
 		var detail string
 		var probeErr error
 		switch acpCfg.BindingMode {
-		case ModeCodexAppServer:
-			detail, probeErr = probeCodexAppServer(testCtx, acpCfg)
 		case ModeACP, "":
 			initResp, err := probeACPInitialize(testCtx, acpCfg)
 			probeErr = err
@@ -297,6 +303,108 @@ func (s *Service) TestBackend(
 		Model:     apiCfg.Model,
 		Detail:    errOrDetail(callErr, detail),
 		LatencyMs: time.Since(start).Milliseconds(),
+	}
+}
+
+// ProbeModels dynamically queries available models from a CLI runtime (e.g., Codex `app-server` `model/list`).
+func (s *Service) ProbeModels(ctx context.Context, req ProbeModelsRequest) TestOutcome {
+	start := time.Now()
+	section := req.Section
+	if section == "" {
+		section = SectionACP
+	}
+	if section != SectionACP {
+		return TestOutcome{
+			OK:       false,
+			Section:  section,
+			Provider: req.Provider,
+			Detail:   "Model catalog probing is intended for Section 2 CLI bindings (Codex)",
+		}
+	}
+
+	cfg, err := s.store.Load(ctx)
+	if err != nil {
+		return TestOutcome{OK: false, Section: SectionACP, Provider: req.Provider, Detail: err.Error()}
+	}
+	id := ACPProviderID(req.Provider)
+	if id == "" {
+		id = cfg.ActiveACPProvider
+	}
+	acpCfg, ok := cfg.ACPProviders[id]
+	if !ok {
+		return TestOutcome{OK: false, Section: SectionACP, Provider: req.Provider, Detail: "unknown ACP provider"}
+	}
+
+	// Merge optional unsaved UI draft fields cleanly so admins can probe before saving.
+	if req.BindingMode != "" {
+		acpCfg.BindingMode = req.BindingMode
+	}
+	if strings.TrimSpace(req.Command) != "" {
+		acpCfg.Command = strings.TrimSpace(req.Command)
+	}
+	if req.Args != nil {
+		acpCfg.Args = append([]string(nil), req.Args...)
+	}
+	if req.EnvHome != nil {
+		acpCfg.EnvHome = strings.TrimSpace(*req.EnvHome)
+	}
+
+	if id != ACPCodex {
+		return TestOutcome{
+			OK:        false,
+			Section:   SectionACP,
+			Provider:  string(id),
+			Model:     acpCfg.Model,
+			Detail:    "Live model probing is supported for Codex CLI; enter a model ID manually for this CLI.",
+			LatencyMs: time.Since(start).Milliseconds(),
+		}
+	}
+
+	probeCtx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	defer cancel()
+
+	return s.executeCodexProbe(probeCtx, ctx, id, acpCfg, start)
+}
+
+func (s *Service) executeCodexProbe(
+	probeCtx context.Context,
+	persistCtx context.Context,
+	id ACPProviderID,
+	acpCfg ACPProviderConfig,
+	start time.Time,
+) TestOutcome {
+	rep, probeErr := probeCodexAppServerDetails(probeCtx, acpCfg)
+	if probeErr != nil {
+		return TestOutcome{
+			OK:        false,
+			Section:   SectionACP,
+			Provider:  string(id),
+			Model:     acpCfg.Model,
+			Detail:    probeErr.Error(),
+			LatencyMs: time.Since(start).Milliseconds(),
+		}
+	}
+
+	probedAt := time.Now().UTC().Format(time.RFC3339)
+	_ = s.store.SaveProbedCatalog(persistCtx, ProbedModelCatalog{
+		Provider:    id,
+		ProbedAt:    probedAt,
+		AccountInfo: rep.AccountInfo,
+		UserAgent:   rep.UserAgent,
+		Models:      rep.Models,
+	})
+
+	return TestOutcome{
+		OK:          true,
+		Section:     SectionACP,
+		Provider:    string(id),
+		Model:       acpCfg.Model,
+		Detail:      rep.Detail,
+		LatencyMs:   time.Since(start).Milliseconds(),
+		AccountInfo: rep.AccountInfo,
+		ProbedAt:    probedAt,
+		UserAgent:   rep.UserAgent,
+		Models:      rep.Models,
 	}
 }
 

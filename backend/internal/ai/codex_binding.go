@@ -12,38 +12,120 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/swarup/medicine_tracker/backend/internal/media"
 )
 
-// probeCodexAppServer verifies `codex app-server` answers JSON-RPC initialize + initialized cleanly.
-func probeCodexAppServer(ctx context.Context, cfg ACPProviderConfig) (string, error) {
+type codexProbeReport struct {
+	UserAgent   string
+	AccountInfo string
+	Models      []ProbedModel
+	Detail      string
+}
+
+// probeCodexAppServerDetails follows t3code's CodexProvider probe:
+// initialize -> initialized -> account/read -> model/list (+ models_cache refresh check for ChatGPT).
+func probeCodexAppServerDetails(ctx context.Context, cfg ACPProviderConfig) (codexProbeReport, error) {
 	cwd, cleanup, err := makeIsolatedRealTempDir("medtracker-codex-probe-")
 	if err != nil {
-		return "", err
+		return codexProbeReport{}, err
 	}
 	defer cleanup()
 
-	args := codexAppServerArgs(cfg.Args)
-	peer, err := startRPCPeer(ctx, cfg.Command, args, cwd, acpEnvMap(cfg), nil, rejectAllCodexRequests)
+	spawnedAt := time.Now()
+	probeCmd, probeArgs := resolveCodexProbeCommand(cfg)
+	peer, err := startRPCPeer(ctx, probeCmd, probeArgs, cwd, codexEnvMap(cfg), nil, rejectAllCodexRequests)
 	if err != nil {
-		return "", err
+		return codexProbeReport{}, err
 	}
 	defer peer.Close()
 
 	rawInit, err := peer.request(ctx, "initialize", codexInitializeParams())
 	if err != nil {
-		return "", fmt.Errorf("codex initialize failed: %w", err)
+		return codexProbeReport{}, fmt.Errorf("codex initialize failed: %w", err)
 	}
 	var initResp struct {
 		UserAgent string `json:"userAgent"`
+		CodexHome string `json:"codexHome"`
 	}
 	_ = json.Unmarshal(rawInit, &initResp)
 	_ = peer.notify("initialized", nil)
-	if initResp.UserAgent == "" {
-		return "codex app-server ready", nil
+
+	// Verify authentication just like t3code's CodexProvider before model discovery.
+	rawAcc, accErr := peer.request(ctx, "account/read", map[string]any{})
+	var accResp struct {
+		Account *struct {
+			Type          string `json:"type"`
+			Email         string `json:"email"`
+			PlanType      string `json:"planType"`
+			WorkspaceName string `json:"workspaceName"`
+		} `json:"account"`
+		RequiresOpenaiAuth bool `json:"requiresOpenaiAuth"`
 	}
-	return initResp.UserAgent, nil
+	if accErr == nil {
+		_ = json.Unmarshal(rawAcc, &accResp)
+		if accResp.Account == nil && accResp.RequiresOpenaiAuth {
+			return codexProbeReport{}, errors.New("Codex CLI is not authenticated (requires OpenAI/ChatGPT login). Run /usr/local/bin/medtracker-codex-login on the server or configure CODEX_HOME")
+		}
+	} else {
+		var rpcErr *rpcErrorShape
+		if !errors.As(accErr, &rpcErr) || rpcErr.Code != -32601 {
+			return codexProbeReport{}, fmt.Errorf("codex account/read failed: %w", accErr)
+		}
+	}
+
+	models, err := requestAllCodexModels(ctx, peer)
+	if err != nil {
+		return codexProbeReport{}, err
+	}
+
+	if accResp.Account != nil && accResp.Account.Type == "chatgpt" && strings.TrimSpace(initResp.CodexHome) != "" {
+		if waitForCodexModelsCacheRefresh(ctx, initResp.CodexHome, spawnedAt) {
+			if refreshed, refErr := requestAllCodexModels(ctx, peer); refErr == nil && len(refreshed) > 0 {
+				models = refreshed
+			}
+		}
+	}
+
+	userAgent := strings.TrimSpace(initResp.UserAgent)
+	if userAgent == "" {
+		userAgent = "codex app-server ready"
+	}
+	var acctInfo string
+	if accResp.Account != nil {
+		acctInfo = formatCodexAccountInfo(
+			accResp.Account.Type,
+			accResp.Account.PlanType,
+			accResp.Account.Email,
+			accResp.Account.WorkspaceName,
+		)
+	}
+
+	visibleCount := 0
+	for _, m := range models {
+		if !m.Hidden {
+			visibleCount++
+		}
+	}
+	parts := []string{userAgent}
+	if acctInfo != "" {
+		parts = append(parts, acctInfo)
+	}
+	if len(models) > 0 {
+		if visibleCount > 0 && visibleCount != len(models) {
+			parts = append(parts, fmt.Sprintf("%d models (%d total w/ hidden)", visibleCount, len(models)))
+		} else {
+			parts = append(parts, fmt.Sprintf("%d models", len(models)))
+		}
+	}
+
+	return codexProbeReport{
+		UserAgent:   userAgent,
+		AccountInfo: acctInfo,
+		Models:      models,
+		Detail:      strings.Join(parts, " · "),
+	}, nil
 }
 
 // runCodexAppServerBinding drives `codex app-server` over stdio JSON-RPC (inspired by t3code's CodexAdapter).
@@ -293,9 +375,7 @@ func runCodexExecBinding(
 	cmd := exec.CommandContext(ctx, resolved, args...)
 	cmd.Dir = cwd
 	configureSubprocessGroup(cmd)
-	if env := acpEnvMap(cfg); len(env) > 0 {
-		cmd.Env = append(os.Environ(), "CODEX_HOME="+env["CODEX_HOME"])
-	}
+	cmd.Env = mergeEnvVars(os.Environ(), codexEnvMap(cfg))
 	cmd.Stdin = strings.NewReader(prompt)
 	var stderr stderrTailBuffer
 	cmd.Stderr = &stderr
@@ -444,6 +524,244 @@ func runClaudeStreamJSONBinding(
 	return "", errors.New("claude CLI exited with empty output")
 }
 
+func codexEnvMap(cfg ACPProviderConfig) map[string]string {
+	env := map[string]string{
+		"CODEX_INTERNAL_ORIGINATOR_OVERRIDE": "medicine-tracker",
+	}
+	if strings.TrimSpace(cfg.EnvHome) != "" {
+		env["CODEX_HOME"] = strings.TrimSpace(cfg.EnvHome)
+	}
+	return env
+}
+
+func resolveCodexProbeCommand(cfg ACPProviderConfig) (string, []string) {
+	cmd := strings.TrimSpace(cfg.Command)
+	if cmd == "" {
+		cmd = "codex"
+	}
+	if cfg.BindingMode == ModeCodexAppServer {
+		return cmd, codexAppServerArgs(cfg.Args)
+	}
+	base := strings.ToLower(filepath.Base(cmd))
+	if strings.Contains(base, "codex-acp") {
+		return "codex", codexAppServerArgs(nil)
+	}
+	return cmd, codexAppServerArgs(nil)
+}
+
+func requestAllCodexModels(ctx context.Context, peer *rpcPeer) ([]ProbedModel, error) {
+	var out []ProbedModel
+	seen := make(map[string]struct{})
+	cursor := ""
+	useIncludeHidden := true
+
+	for page := 0; page < 20; page++ {
+		params := map[string]any{}
+		if useIncludeHidden {
+			params["includeHidden"] = true
+		}
+		if cursor != "" {
+			params["cursor"] = cursor
+		}
+
+		rawResp, err := peer.request(ctx, "model/list", params)
+		if err != nil && useIncludeHidden && page == 0 {
+			var rpcErr *rpcErrorShape
+			if errors.As(err, &rpcErr) && rpcErr.Code == -32602 {
+				useIncludeHidden = false
+				rawResp, err = peer.request(ctx, "model/list", map[string]any{})
+			}
+		}
+		if err != nil {
+			return nil, fmt.Errorf("codex model/list failed: %w", err)
+		}
+
+		var resp struct {
+			Data []struct {
+				ID                        string   `json:"id"`
+				Model                     string   `json:"model"`
+				DisplayName               string   `json:"displayName"`
+				Description               string   `json:"description"`
+				Hidden                    bool     `json:"hidden"`
+				IsDefault                 bool     `json:"isDefault"`
+				InputModalities           []string `json:"inputModalities"`
+				DefaultReasoningEffort    string   `json:"defaultReasoningEffort"`
+				Upgrade                   *string  `json:"upgrade"`
+				SupportedReasoningEfforts []struct {
+					ReasoningEffort string `json:"reasoningEffort"`
+				} `json:"supportedReasoningEfforts"`
+			} `json:"data"`
+			NextCursor *string `json:"nextCursor"`
+		}
+		if err := json.Unmarshal(rawResp, &resp); err != nil {
+			return nil, fmt.Errorf("decode codex model/list response: %w", err)
+		}
+
+		for _, m := range resp.Data {
+			slug := strings.TrimSpace(m.Model)
+			if slug == "" {
+				slug = strings.TrimSpace(m.ID)
+			}
+			if slug == "" {
+				continue
+			}
+			if _, dup := seen[slug]; dup {
+				continue
+			}
+			seen[slug] = struct{}{}
+
+			displayName := strings.TrimSpace(m.DisplayName)
+			if displayName == "" {
+				displayName = slug
+			}
+
+			supportsImage := len(m.InputModalities) == 0 // Codex schema default is ["text", "image"]
+			for _, mod := range m.InputModalities {
+				if strings.EqualFold(strings.TrimSpace(mod), "image") {
+					supportsImage = true
+					break
+				}
+			}
+
+			efforts := make([]string, 0, len(m.SupportedReasoningEfforts))
+			for _, e := range m.SupportedReasoningEfforts {
+				if v := strings.TrimSpace(e.ReasoningEffort); v != "" {
+					efforts = append(efforts, v)
+				}
+			}
+
+			upgrade := ""
+			if m.Upgrade != nil {
+				upgrade = strings.TrimSpace(*m.Upgrade)
+			}
+
+			out = append(out, ProbedModel{
+				ID:                     slug,
+				DisplayName:            displayName,
+				Description:            strings.TrimSpace(m.Description),
+				IsDefault:              m.IsDefault,
+				Hidden:                 m.Hidden,
+				SupportsImage:          supportsImage,
+				InputModalities:        m.InputModalities,
+				DefaultReasoningEffort: strings.TrimSpace(m.DefaultReasoningEffort),
+				SupportedEfforts:       efforts,
+				UpgradeModel:           upgrade,
+			})
+		}
+
+		if resp.NextCursor == nil || strings.TrimSpace(*resp.NextCursor) == "" {
+			break
+		}
+		cursor = strings.TrimSpace(*resp.NextCursor)
+	}
+
+	return out, nil
+}
+
+// waitForCodexModelsCacheRefresh waits briefly if Codex is refreshing `<codexHome>/models_cache.json` after spawn.
+func waitForCodexModelsCacheRefresh(ctx context.Context, codexHome string, spawnedAt time.Time) bool {
+	cachePath := filepath.Join(codexHome, "models_cache.json")
+	isFresh := func() (exists bool, fresh bool) {
+		raw, err := os.ReadFile(cachePath)
+		if err != nil {
+			return false, false
+		}
+		var stamp struct {
+			FetchedAt string `json:"fetched_at"`
+		}
+		if err := json.Unmarshal(raw, &stamp); err != nil || strings.TrimSpace(stamp.FetchedAt) == "" {
+			return true, false
+		}
+		ts, err := time.Parse(time.RFC3339Nano, strings.TrimSpace(stamp.FetchedAt))
+		if err != nil {
+			return true, false
+		}
+		return true, !ts.Before(spawnedAt)
+	}
+
+	exists, fresh := isFresh()
+	if !exists || fresh {
+		return false
+	}
+
+	deadline := time.NewTimer(1800 * time.Millisecond)
+	defer deadline.Stop()
+	ticker := time.NewTicker(150 * time.Millisecond)
+	defer ticker.Stop()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return false
+		case <-deadline.C:
+			return false
+		case <-ticker.C:
+			if _, ok := isFresh(); ok {
+				return true
+			}
+		}
+	}
+}
+
+func formatCodexAccountInfo(acctType, planType, email, workspace string) string {
+	var base string
+	switch acctType {
+	case "apiKey":
+		base = "OpenAI API Key"
+	case "amazonBedrock":
+		base = "Amazon Bedrock"
+	case "gcp":
+		base = "Google Cloud Vertex AI"
+	case "chatgpt":
+		base = codexPlanLabel(planType)
+		if base == "" {
+			base = "ChatGPT Account"
+		}
+	default:
+		base = strings.TrimSpace(acctType)
+	}
+	var suffix []string
+	if strings.TrimSpace(email) != "" {
+		suffix = append(suffix, strings.TrimSpace(email))
+	}
+	if strings.TrimSpace(workspace) != "" {
+		suffix = append(suffix, strings.TrimSpace(workspace))
+	}
+	if len(suffix) > 0 {
+		return fmt.Sprintf("%s (%s)", base, strings.Join(suffix, " · "))
+	}
+	return base
+}
+
+func codexPlanLabel(planType string) string {
+	switch strings.ToLower(strings.TrimSpace(planType)) {
+	case "free":
+		return "ChatGPT Free Subscription"
+	case "go":
+		return "ChatGPT Go Subscription"
+	case "plus":
+		return "ChatGPT Plus Subscription"
+	case "pro":
+		return "ChatGPT Pro 200 Subscription"
+	case "prolite":
+		return "ChatGPT Pro 100 Subscription"
+	case "promax":
+		return "ChatGPT Pro 500 Subscription"
+	case "self_serve_business_prolite":
+		return "ChatGPT Business Premium Subscription"
+	case "team", "self_serve_business_usage_based", "business":
+		return "ChatGPT Business Subscription"
+	case "ent26", "enterprise_cbp_automation", "enterprise_cbp_usage_based", "enterprise":
+		return "ChatGPT Enterprise Subscription"
+	case "edu", "edu_plus", "edu_pro":
+		return "ChatGPT Edu Subscription"
+	case "unknown":
+		return "ChatGPT Subscription"
+	default:
+		return ""
+	}
+}
+
 func codexAppServerArgs(extra []string) []string {
 	hasSub := false
 	for _, a := range extra {
@@ -467,7 +785,7 @@ func codexInitializeParams() map[string]any {
 			"version": "1.0.0",
 		},
 		"capabilities": map[string]any{
-			"experimentalApi": false,
+			"experimentalApi": true,
 		},
 	}
 }

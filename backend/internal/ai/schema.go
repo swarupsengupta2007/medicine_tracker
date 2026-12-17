@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
 	"regexp"
 	"strconv"
 	"strings"
@@ -22,6 +23,7 @@ func MedicineExtractionJSONSchema() map[string]any {
 			"dosage_form",
 			"default_unit",
 			"pack_size",
+			"remaining_quantity",
 			"suggested_category",
 			"expiry",
 			"batch_number",
@@ -42,6 +44,9 @@ func MedicineExtractionJSONSchema() map[string]any {
 				"enum": []string{"tablets", "capsules", "ml", "bottles", "tubes", "sachets", "units"},
 			},
 			"pack_size": map[string]any{"type": "number"},
+			"remaining_quantity": map[string]any{
+				"type": []string{"number", "null"},
+			},
 			"suggested_category": map[string]any{"type": "string"},
 			"expiry":             map[string]any{"type": "string"},
 			"batch_number":       map[string]any{"type": "string"},
@@ -81,18 +86,24 @@ Extract ALL legible pharmaceutical metadata into a single strict JSON object mat
   "dosage_form": "Tablet|Capsule|Syrup|Drops|Ointment|Inhaler|Other",
   "default_unit": "tablets|capsules|ml|bottles|tubes|sachets|units",
   "pack_size": 10,
+  "remaining_quantity": "integer/number or null (count of intact, unopened tablets/capsules visibly remaining in the strip(s); null if not visually countable)",
   "suggested_category": "exact match from [%s]",
   "expiry": "MM/YYYY (convert EXP AUG 2027, 08/27, or 2027-08 into MM/YYYY; empty if absent)",
   "batch_number": "string (from B.No / Batch / Lot; empty if absent)",
   "barcode": "string (digits if printed cleanly; empty if absent)",
   "ingredients": [{"name": "Generic salt/ingredient", "strength": "e.g. 650mg or 120mg/5ml"}],
-  "notes": "brief printed storage or usage note if helpful",
+  "notes": "brief printed storage/usage note, plus strip count summary if partially used",
   "confidence": "high|medium|low"
 }
 Rules:
 - Read embossed or dot-matrix EXP dates carefully (never confuse Mfg Date with Exp Date).
 - Separate combined strengths into separate ingredient objects (e.g. Amoxycillin 500mg + Clavulanic Acid 125mg).
 - For syrups/bottles, set pack_size to bottle volume (e.g. 100) and default_unit to "ml".
+- For tablet/capsule blister strips:
+  * Set pack_size to the standard full strip/pack size if printed or clearly inferable from the full grid (e.g. 10 or 15).
+  * Carefully count every intact, unopened blister pocket/tablet visibly remaining for remaining_quantity. Ignore torn/popped/empty foil holes, crushed empty bubbles, or cut-off portions. Set 0 if all visible pockets are punctured/empty.
+  * If multiple photos show the front and back of the SAME strip, count that strip's remaining tablets once (using whichever angle clearly shows the pockets).
+  * If individual blister pockets/tablets are NOT visibly countable (e.g., closed cardboard carton, opaque bottle, or PDF/text prescription), set remaining_quantity to null instead of guessing.
 - Return ONLY the raw JSON object.`, catList)
 }
 
@@ -107,6 +118,7 @@ Return ONLY a valid JSON object matching this schema (no markdown):
   "dosage_form": "Tablet|Capsule|Syrup|Drops|Ointment|Inhaler|Other",
   "default_unit": "tablets|capsules|ml|bottles|tubes|sachets|units",
   "pack_size": 10,
+  "remaining_quantity": null,
   "suggested_category": "one of [%s]",
   "expiry": "",
   "batch_number": "",
@@ -174,6 +186,7 @@ type rawExtractionEnvelope struct {
 	DosageForm        string `json:"dosage_form"`
 	DefaultUnit       string `json:"default_unit"`
 	PackSize          any    `json:"pack_size"`
+	RemainingQuantity any    `json:"remaining_quantity"`
 	SuggestedCategory string `json:"suggested_category"`
 	Expiry            string `json:"expiry"`
 	BatchNumber       string `json:"batch_number"`
@@ -225,6 +238,7 @@ func ParseExtractionJSON(rawText string) (ExtractionResult, error) {
 		DosageForm:        normalizeDosageFormValue(env.DosageForm),
 		DefaultUnit:       normalizeUnitValue(env.DefaultUnit, env.DosageForm),
 		PackSize:          parseFlexibleFloat(env.PackSize),
+		RemainingQuantity: parseOptionalNonNegativeFloat(env.RemainingQuantity),
 		SuggestedCategory: strings.TrimSpace(env.SuggestedCategory),
 		Expiry:            NormalizeExpiryDisplay(env.Expiry),
 		BatchNumber:       strings.TrimSpace(env.BatchNumber),
@@ -309,22 +323,44 @@ func extractJSONObject(raw string) string {
 	return candidate
 }
 
-func parseFlexibleFloat(v any) float64 {
+func parseNumericValue(v any) (float64, bool) {
+	if v == nil {
+		return 0, false
+	}
 	switch x := v.(type) {
 	case float64:
-		if x > 0 {
-			return x
+		if !math.IsNaN(x) && !math.IsInf(x, 0) {
+			return x, true
 		}
 	case string:
-		fields := strings.Fields(strings.TrimSpace(x))
+		trimmed := strings.TrimSpace(x)
+		if trimmed == "" || strings.EqualFold(trimmed, "null") || strings.EqualFold(trimmed, "n/a") {
+			return 0, false
+		}
+		fields := strings.Fields(trimmed)
 		if len(fields) > 0 {
 			cleaned := strings.TrimRight(fields[0], ",;abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ")
-			if f, err := strconv.ParseFloat(cleaned, 64); err == nil && f > 0 {
-				return f
+			if f, err := strconv.ParseFloat(cleaned, 64); err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) {
+				return f, true
 			}
 		}
 	}
+	return 0, false
+}
+
+func parseFlexibleFloat(v any) float64 {
+	if f, ok := parseNumericValue(v); ok && f > 0 {
+		return f
+	}
 	return 0
+}
+
+func parseOptionalNonNegativeFloat(v any) *float64 {
+	if f, ok := parseNumericValue(v); ok && f >= 0 {
+		val := f
+		return &val
+	}
+	return nil
 }
 
 func normalizeDosageFormValue(raw string) string {

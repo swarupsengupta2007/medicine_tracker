@@ -15,8 +15,9 @@ import (
 )
 
 const (
-	settingsKeyAIConfig = "ai_config"
-	settingsKeyPrefix   = "ai_api_key_"
+	settingsKeyAIConfig     = "ai_config"
+	settingsKeyPrefix       = "ai_api_key_"
+	settingsKeyProbedPrefix = "ai_probed_models_"
 )
 
 // DefaultStoredConfig builds initial defaults for all 7 API providers and 5 ACP CLI bindings.
@@ -208,6 +209,7 @@ func (s *ConfigStore) View(ctx context.Context) (SettingsPayload, error) {
 	}
 
 	compat := cfg.APIProviders[APIOpenAICompat]
+	probed, _ := s.LoadProbedCatalogs(ctx)
 	return SettingsPayload{
 		StoredConfig:     sanitized,
 		LegacyCompatible: compat.BaseURL != "" && compat.Model != "",
@@ -215,6 +217,7 @@ func (s *ConfigStore) View(ctx context.Context) (SettingsPayload, error) {
 		APICatalog:       APIProviderCatalog,
 		ACPCatalog:       ACPProviderCatalog,
 		CLIProbes:        ProbeLocalCLIs(cfg.ACPProviders),
+		ProbedCatalogs:   probed,
 	}, nil
 }
 
@@ -246,10 +249,10 @@ func (s *ConfigStore) Update(ctx context.Context, upd SettingsUpdate) (SettingsP
 	if upd.ReasoningEffort != nil {
 		eff := strings.ToLower(strings.TrimSpace(*upd.ReasoningEffort))
 		switch eff {
-		case "", "none", "low", "medium", "high":
+		case "", "none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra", "persistent":
 			cur.ReasoningEffort = eff
 		default:
-			return SettingsPayload{}, errValidation("reasoning_effort must be none, low, medium, or high")
+			return SettingsPayload{}, errValidation("reasoning_effort must be none, minimal, low, medium, high, xhigh, max, ultra, or persistent")
 		}
 	}
 	if upd.TimeoutSeconds != nil {
@@ -379,6 +382,42 @@ func (s *ConfigStore) UpdateLegacyCompat(ctx context.Context, raw map[string]str
 		APIProviders:      map[APIProviderID]APIProviderUpdate{APIOpenAICompat: compatPatch},
 	})
 	return err
+}
+
+// SaveProbedCatalog persists the latest non-secret dynamically probed model catalog for one CLI provider.
+func (s *ConfigStore) SaveProbedCatalog(ctx context.Context, cat ProbedModelCatalog) error {
+	if cat.Provider == "" {
+		return nil
+	}
+	raw, err := json.Marshal(cat)
+	if err != nil {
+		return err
+	}
+	now := time.Now().UTC().Format(time.RFC3339)
+	return s.upsertSetting(ctx, settingsKeyProbedPrefix+string(cat.Provider), string(raw), now)
+}
+
+// LoadProbedCatalogs returns previously cached model catalogs keyed by ACP provider ID.
+func (s *ConfigStore) LoadProbedCatalogs(ctx context.Context) (map[ACPProviderID]ProbedModelCatalog, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT key, value FROM system_settings WHERE key LIKE ?`, settingsKeyProbedPrefix+"%")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[ACPProviderID]ProbedModelCatalog)
+	for rows.Next() {
+		var k, v string
+		if scanErr := rows.Scan(&k, &v); scanErr != nil {
+			continue
+		}
+		var cat ProbedModelCatalog
+		if jsonErr := json.Unmarshal([]byte(v), &cat); jsonErr != nil || cat.Provider == "" {
+			continue
+		}
+		out[cat.Provider] = cat
+	}
+	return out, rows.Err()
 }
 
 func (s *ConfigStore) upsertSetting(ctx context.Context, key, value, now string) error {

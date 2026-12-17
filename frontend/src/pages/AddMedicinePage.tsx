@@ -104,7 +104,14 @@ export function AddMedicinePage() {
     if (res.brand_name) setBrandName(res.brand_name);
     if (res.dosage_form) setDosageForm(res.dosage_form);
     if (res.default_unit) setUnit(res.default_unit);
-    if (res.pack_size && res.pack_size > 0) {
+    const hasRemaining =
+      typeof res.remaining_quantity === 'number' &&
+      Number.isFinite(res.remaining_quantity) &&
+      res.remaining_quantity > 0;
+    if (hasRemaining) {
+      setPacks(1);
+      setPackSize(res.remaining_quantity!);
+    } else if (res.pack_size && res.pack_size > 0) {
       setPackSize(res.pack_size);
       setPacks(1);
     }
@@ -317,6 +324,11 @@ export function AddMedicinePage() {
             Extracted via <strong>{extractionInfo.provider}</strong>
             {extractionInfo.model ? ` (${extractionInfo.model})` : ''}{' '}
             {extractionInfo.confidence ? `• confidence: ${extractionInfo.confidence}` : ''}
+            {typeof extractionInfo.remaining_quantity === 'number'
+              ? ` • strip count: ${extractionInfo.remaining_quantity}${
+                  extractionInfo.pack_size ? ` / ${extractionInfo.pack_size}` : ''
+                } ${extractionInfo.default_unit || unit} left`
+              : ''}
             {extractionInfo.catalog_matched ? ' • enriched from local medicine catalog' : ''}
             {extractionInfo.manufacturer ? ` • Mfg: ${extractionInfo.manufacturer}` : ''}
             {extractionInfo.notes ? ` • ${extractionInfo.notes}` : ''}
@@ -491,6 +503,62 @@ export function AddMedicinePage() {
           </div>
         </div>
 
+        {extractionInfo && typeof extractionInfo.remaining_quantity === 'number' && (
+          <div
+            className={`text-xs rounded-xl px-3 py-2 flex items-center justify-between flex-wrap gap-2 ${
+              extractionInfo.remaining_quantity === 0
+                ? 'bg-amber-50 border border-amber-200 text-amber-800'
+                : 'bg-indigo-50 border border-indigo-200 text-indigo-900'
+            }`}
+          >
+            <span>
+              {extractionInfo.remaining_quantity === 0 ? (
+                <>
+                  AI detected <strong>0</strong> unopened tablets/capsules remaining in this strip — adjust quantity manually if needed.
+                </>
+              ) : (
+                <>
+                  Detected <strong>{extractionInfo.remaining_quantity}</strong> remaining in strip
+                  {extractionInfo.pack_size && extractionInfo.pack_size !== extractionInfo.remaining_quantity
+                    ? ` (full pack printed: ${extractionInfo.pack_size})`
+                    : ''}
+                  .
+                </>
+              )}
+            </span>
+            {extractionInfo.pack_size &&
+              extractionInfo.pack_size > 0 &&
+              extractionInfo.remaining_quantity !== extractionInfo.pack_size && (
+                <div className="flex items-center gap-2">
+                  {extractionInfo.remaining_quantity > 0 && packs * packSize !== extractionInfo.remaining_quantity && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPacks(1);
+                        setPackSize(extractionInfo.remaining_quantity!);
+                      }}
+                      className="underline font-medium hover:text-indigo-700"
+                    >
+                      Use detected ({extractionInfo.remaining_quantity})
+                    </button>
+                  )}
+                  {packs * packSize !== extractionInfo.pack_size && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setPacks(1);
+                        setPackSize(extractionInfo.pack_size!);
+                      }}
+                      className="underline font-medium hover:text-indigo-700"
+                    >
+                      Use full pack ({extractionInfo.pack_size})
+                    </button>
+                  )}
+                </div>
+              )}
+          </div>
+        )}
+
         <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
           <div>
             <label className="block text-sm font-medium text-slate-700 mb-1">Storage Location</label>
@@ -523,7 +591,7 @@ export function AddMedicinePage() {
           disabled={saving}
           className="w-full rounded-xl bg-teal-600 text-white py-2.5 text-sm font-semibold hover:bg-teal-700 disabled:opacity-60"
         >
-          {saving ? 'Saving...' : `Save Batch (${packs * packSize} ${unit})`}
+          {saving ? 'Saving...' : `Save Batch (${Number((packs * packSize).toFixed(2))} ${unit})`}
         </button>
       </form>
 
